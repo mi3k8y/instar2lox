@@ -11,8 +11,8 @@ else
   echo "<WARNING> No backup found in $BK - configuration starts empty."
 fi
 chmod 600 $LBPCONFIG/$PDIR/instar2lox.json 2>/dev/null
-chmod 755 $LBPBIN/$PDIR/worker.pl $LBPBIN/$PDIR/alarmd.pl $LBHOMEDIR/webfrontend/htmlauth/plugins/$PDIR/index.cgi
-rm -f $LBPDATA/$PDIR/alarmd.pid
+chmod 755 $LBPBIN/$PDIR/worker.pl $LBPBIN/$PDIR/alarmd.pl $LBPBIN/$PDIR/cloudd.pl $LBHOMEDIR/webfrontend/htmlauth/plugins/$PDIR/index.cgi
+rm -f $LBPDATA/$PDIR/alarmd.pid $LBPDATA/$PDIR/cloudd.pid
 # Start the worker (and with it the alarm listener) now instead of waiting for cron.
 export PERL5LIB=$LBHOMEDIR/libs/perllib
 nohup /usr/bin/perl $LBPBIN/$PDIR/worker.pl > /dev/null 2>&1 &

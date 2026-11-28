@@ -56,6 +56,11 @@ if ($action eq 'download_viu') {
         for my $f (['offline', '1 = camera not reachable'], ['outdated', '1 = firmware outdated'], ['alarm', 'Alarm pulse, value = INSTAR trigger code']) {
             $xml .= qq{  <VirtualInUdpCmd Title="$n $f->[0]" Comment="$f->[1]" Address="" Check="$pre.$cam->{id}.$f->[0]=\\v"$attrs/>\n};
         }
+        if ($c->{global}{cloud_enable}) {
+            for my $k (Instar2Lox::cloud_wanted($c)) {
+                $xml .= qq{  <VirtualInUdpCmd Title="$n $k (cloud)" Comment="Pulse 1 = INSTAR Cloud detected a $k" Address="" Check="$pre.$cam->{id}.$k=\\v"$attrs/>\n};
+            }
+        }
     }
     $xml .= "</VirtualInUdp>\n";
     binmode(STDOUT, ':encoding(UTF-8)');
@@ -293,6 +298,56 @@ elsif ($action eq 'test_alarm') {
     }
     $page = 'mqtt';
 }
+elsif ($action eq 'save_cloud') {
+    my $g = $c->{global};
+    $g->{cloud_enable}   = P('cloud_enable') eq '1' ? 1 : 0;
+    my $u = P('cloud_user'); $u =~ s/^\s+|\s+$//g;
+    $g->{cloud_user}     = $u;
+    $g->{cloud_pass}     = P('cloud_pass') if P('cloud_pass') ne '';
+    $g->{cloud_pass}     = '' if P('cloud_clear') eq '1';
+    $g->{cloud_poll_sec} = int(P('cloud_poll_sec') || 15);
+    $g->{cloud_poll_sec} = 10 if $g->{cloud_poll_sec} < 10;
+    $g->{cloud_objects}  = join(',', grep { P("obj_$_") eq '1' } map { $_->[0] } @Instar2Lox::CLOUD_OBJECTS);
+    Instar2Lox::save_cfg($c);
+    if ($g->{cloud_enable} && !(length $g->{cloud_user} && length $g->{cloud_pass})) {
+        push @err, 'Cloud object detection is enabled, but the INSTAR Cloud login is incomplete.';
+    }
+    Instar2Lox::start_cloudd() if $g->{cloud_enable};
+    Instar2Lox::stop_cloudd() unless $g->{cloud_enable};
+    push @ok, 'Cloud settings saved.';
+    $page = 'cloud';
+}
+elsif ($action eq 'save_cloud_map') {
+    my %m;
+    for my $k ($q->param) {
+        next unless $k =~ /^map_(\d+)$/;
+        my $v = P($k);
+        $m{$1} = $v if $v eq '-' || ($v ne '' && Instar2Lox::find_cam($c, $v));
+    }
+    $c->{global}{cloud_map} = \%m;
+    Instar2Lox::save_cfg($c);
+    push @ok, 'Camera assignment saved.';
+    $page = 'cloud';
+}
+elsif ($action eq 'cloud_test') {
+    my $cs = Instar2Lox::load_json($Instar2Lox::CLOUD_FILE, {});
+    my ($ok, $list, $e) = Instar2Lox::cloud_alarms($c, $cs, 10);
+    Instar2Lox::save_json_atomic($Instar2Lox::CLOUD_FILE, $cs); chmod 0600, $Instar2Lox::CLOUD_FILE;
+    if ($ok) {
+        push @ok, 'INSTAR Cloud login OK, ' . scalar(@$list) . ' recent alarm(s) read.';
+        Instar2Lox::save_json_atomic("$lbpdatadir/cloud_test.json", { time => time(), list => $list });
+    } else { push @err, $e; }
+    LOGINF('Cloud connection test: ' . ($ok ? 'OK' : $e));
+    $page = 'cloud';
+}
+elsif ($action eq 'cloudd_restart') {
+    Instar2Lox::stop_cloudd();
+    sleep 2;
+    if (!$c->{global}{cloud_enable}) { push @err, 'Cloud object detection is disabled.'; }
+    elsif (Instar2Lox::start_cloudd()) { push @ok, 'Cloud poller restarted.'; }
+    else { push @err, 'Cloud poller did not start - see the Logs tab.'; }
+    $page = 'cloud';
+}
 elsif ($action eq 'alarmd_restart') {
     Instar2Lox::stop_alarmd();
     sleep 2;
@@ -311,9 +366,9 @@ my $st = Instar2Lox::read_state();
 LoxBerry::Web::lbheader("INSTAR2Lox V$version", '', 'help.html');
 binmode(STDOUT, ':encoding(UTF-8)');
 print css();
-my %tabs = (cams => 'Cameras', bulk => 'Bulk settings', mqtt => 'MQTT &amp; Alarms', settings => 'Settings', loxone => 'Loxone', logs => 'Logs');
+my %tabs = (cams => 'Cameras', bulk => 'Bulk settings', mqtt => 'MQTT &amp; Alarms', cloud => 'Cloud AI', settings => 'Settings', loxone => 'Loxone', logs => 'Logs');
 print '<div class="i2l-nav">';
-for my $t (qw(cams bulk mqtt settings loxone logs)) {
+for my $t (qw(cams bulk mqtt cloud settings loxone logs)) {
     my $cls = ($page eq $t || ($t eq 'cams' && $page eq 'edit')) ? ' class="active"' : '';
     print qq{<a href="index.cgi?page=$t"$cls>$tabs{$t}</a>};
 }
@@ -324,6 +379,7 @@ print qq{<div class="i2l-msg err">} . H($_) . '</div>' for @err;
 if    ($page eq 'edit')     { page_edit(); }
 elsif ($page eq 'bulk')     { page_bulk(); }
 elsif ($page eq 'mqtt')     { page_mqtt(); }
+elsif ($page eq 'cloud')    { page_cloud(); }
 elsif ($page eq 'settings') { page_settings(); }
 elsif ($page eq 'loxone')   { page_loxone(); }
 elsif ($page eq 'logs')     { page_logs(); }
@@ -633,6 +689,80 @@ sub page_mqtt {
     }
 }
 
+sub page_cloud {
+    my $g   = $c->{global};
+    my $cs  = Instar2Lox::load_json($Instar2Lox::CLOUD_FILE, {});
+    my $pid = Instar2Lox::cloudd_pid();
+    my %want = map { ($_ => 1) } Instar2Lox::cloud_wanted($c);
+    my $pre = H($g->{udp_prefix});
+    print '<h2>INSTAR Cloud object detection</h2>';
+    print '<p class="i2l-hint">The cameras upload their alarm videos to the INSTAR Cloud, the cloud recognises persons, vehicles and animals and marks false alarms '
+        . '(wind, rain, light). The plugin reads the result from the cloud and sends <code>' . $pre . '.&lt;camera&gt;.person=1</code> to Loxone only for verified objects. '
+        . 'No port forwarding is needed. The result arrives after the upload and analysis (typically 20-60 s), so keep the MQTT alarm for the immediate tablet pop-up.</p>';
+    print '<table class="i2l-form">';
+    print '<tr><td>Status</td><td>' . ($pid ? qq{<span class="b green">running</span> (PID $pid)} : ($g->{cloud_enable} ? '<span class="b red">not running</span>' : '<span class="b grey">disabled</span>'))
+        . ' ' . btn('cloudd_restart', 'Restart') . ' ' . btn('cloud_test', 'Test connection') . '</td></tr>';
+    print '<tr><td>Last poll</td><td>' . Instar2Lox::fmt_time($cs->{last_poll}) . (length($cs->{error} // '') ? ' <span class="b red">error</span> ' . H($cs->{error}) : ($cs->{last_poll} ? ' <span class="b green">OK</span>' : '')) . '</td></tr>';
+    print '</table>';
+
+    print qq{<form method="post" action="index.cgi" data-ajax="false"><input type="hidden" name="action" value="save_cloud">};
+    print '<h3>Settings</h3><table class="i2l-form">';
+    print '<tr><td>Cloud object detection</td><td>' . sel('cloud_enable', $g->{cloud_enable} ? 1 : 0, 0 => 'disabled', 1 => 'enabled') . '</td><td></td></tr>';
+    print '<tr><td>INSTAR Cloud e-mail</td><td><input name="cloud_user" value="' . H($g->{cloud_user}) . '" data-role="none" size="30" autocomplete="off"></td><td>login of your INSTAR Cloud account</td></tr>';
+    print '<tr><td>INSTAR Cloud password</td><td><input type="password" name="cloud_pass" value="" data-role="none" autocomplete="new-password"></td><td>'
+        . (length $g->{cloud_pass} ? 'stored - leave empty to keep, ' . sel('cloud_clear', '0', 0 => 'keep', 1 => 'remove') : '<b>not set</b>') . '</td></tr>';
+    print '<tr><td>Poll every</td><td>' . sel('cloud_poll_sec', $g->{cloud_poll_sec}, map { ($_ => "$_ s") } 10, 15, 30, 60) . '</td><td></td></tr>';
+    print '<tr><td>Send to Loxone</td><td>' . join(' ', map { '<label><input type="checkbox" name="obj_' . $_->[0] . '" value="1" data-role="none"' . ($want{ $_->[0] } ? ' checked' : '') . '> ' . $_->[2] . '</label>' } @Instar2Lox::CLOUD_OBJECTS)
+        . '</td><td>cloud false alarms are never sent</td></tr>';
+    print '</table><button type="submit" class="i2l-btn" data-role="none">Save cloud settings</button></form>';
+
+    print '<h3>Checklist</h3><ol class="i2l-hint">'
+        . '<li>Each camera is added in the INSTAR Cloud, with False-Alarm-Detection "Enabled incl. Rain-Detection" for outdoor cameras and object detection active.</li>'
+        . '<li><a href="index.cgi?page=bulk">Bulk settings</a> &rarr; Notifications &rarr; <b>Alarm video to INSTAR Cloud</b> = on.</li>'
+        . '<li>Check below that every cloud camera is assigned to the right plugin camera, then download the new VIU template on the <a href="index.cgi?page=loxone">Loxone</a> tab.</li></ol>';
+
+    my %cams = %{ $cs->{cams} || {} };
+    my $test = Instar2Lox::load_json("$lbpdatadir/cloud_test.json", {});
+    for my $al (@{ $test->{list} || [] }) { $cams{ $al->{cam_id} } ||= { name => $al->{name}, last => $al->{start} }; }
+    print '<h3>Cloud cameras</h3>';
+    if (!%cams) {
+        print '<p class="i2l-hint">No cloud camera seen yet. Use <b>Test connection</b> - cameras appear here with their first alarm in the cloud.</p>';
+    } else {
+        my @opts = ('' => 'automatic', '-' => 'ignore', map { ($_->{id} => "$_->{name} ($_->{ip})" . (length $_->{mqtt_id} ? " - $_->{mqtt_id}" : '')) } @{ $c->{cameras} });
+        print qq{<form method="post" action="index.cgi" data-ajax="false"><input type="hidden" name="action" value="save_cloud_map">};
+        print '<table class="i2l-tab"><tr><th>Cloud camera</th><th>Last cloud alarm</th><th>Plugin camera</th><th>Loxone input</th><th>Detected</th></tr>';
+        for my $cid (sort { ($cams{$a}{name} // '') cmp ($cams{$b}{name} // '') } keys %cams) {
+            my $cc  = $cams{$cid};
+            my $tgt = Instar2Lox::cloud_target($c, $cid, $cc->{name});
+            my $cnt = join(', ', map { ($cc->{"count_$_->[0]"} // 0) . 'x ' . lc($_->[2]) } grep { $cc->{"count_$_->[0]"} } @Instar2Lox::CLOUD_OBJECTS);
+            $cnt .= ($cnt ? ', ' : '') . "$cc->{count_false}x false alarm" if $cc->{count_false};
+            print '<tr><td><b>' . H($cc->{name}) . '</b><br><small>ID ' . H($cid) . '</small></td><td>' . H($cc->{last} // '-') . '</td><td>'
+                . sel("map_$cid", $g->{cloud_map}{$cid} // '', @opts) . '</td><td>'
+                . (length $tgt ? '<code>' . $pre . '.' . H($tgt) . '.person</code>' . ($tgt =~ /^cloud\d+$/ ? '<br><small>not assigned - pick the camera</small>' : '') : '<small>ignored</small>')
+                . '</td><td><small>' . ($cnt || '-') . '</small></td></tr>';
+        }
+        print '</table><button type="submit" class="i2l-btn" data-role="none">Save assignment</button></form>';
+    }
+
+    my @ev = reverse @{ $cs->{events} || [] };
+    if (@ev) {
+        print '<h3>Recent cloud results</h3><table class="i2l-tab"><tr><th>Received</th><th>Alarm time (cloud)</th><th>Camera</th><th>Result</th><th>Sent to Loxone</th></tr>';
+        for my $e (@ev[0 .. ($#ev < 29 ? $#ev : 29)]) {
+            print '<tr><td>' . Instar2Lox::fmt_time($e->{t}) . '</td><td>' . H($e->{start}) . '</td><td>' . H($e->{name}) . '</td><td>'
+                . ($e->{false} ? '<span class="b grey">false alarm</span>' : H(Instar2Lox::cloud_object_text($e->{object}))) . '</td><td>'
+                . (length $e->{sent} ? '<span class="b green">' . H(join(', ', map { "$e->{target}.$_" } split /,/, $e->{sent})) . '</span>' : '-') . '</td></tr>';
+        }
+        print '</table>';
+    } elsif (@{ $test->{list} || [] }) {
+        print '<h3>Latest cloud alarms (connection test ' . Instar2Lox::fmt_time($test->{time}) . ')</h3><table class="i2l-tab"><tr><th>Alarm time</th><th>Camera</th><th>Result</th></tr>';
+        for my $al (@{ $test->{list} }) {
+            print '<tr><td>' . H($al->{start}) . '</td><td>' . H($al->{name}) . '</td><td>'
+                . ($al->{is_falsealarm} ? '<span class="b grey">false alarm</span>' : H(Instar2Lox::cloud_object_text($al->{object}))) . '</td></tr>';
+        }
+        print '</table>';
+    }
+}
+
 sub page_settings {
     my $g  = $c->{global};
     my %ms = LoxBerry::System::get_miniservers();
@@ -684,13 +814,16 @@ sub page_loxone {
         print "<tr><td><code>$pre.$i.offline=\\v</code></td><td>$n: 1 = not reachable</td></tr>";
         print "<tr><td><code>$pre.$i.outdated=\\v</code></td><td>$n: 1 = firmware outdated</td></tr>";
         print "<tr><td><code>$pre.$i.alarm=\\v</code></td><td>$n: alarm pulse, value = trigger (1-4 zone, 5 PIR, 6 sound, 7-10 zone 1-4 + PIR)</td></tr>";
+        if ($c->{global}{cloud_enable}) {
+            print "<tr><td><code>$pre.$i.$_=\\v</code></td><td>$n: pulse 1 = INSTAR Cloud detected a $_ (verified, arrives after the video upload)</td></tr>" for Instar2Lox::cloud_wanted($c);
+        }
     }
     print '</table>';
     print '<h3>Kitchen tablet pop-up</h3><p>Connect <code>' . $pre . '.&lt;camera&gt;.alarm</code> through a comparator (&gt; 0) to the bell input of that camera\'s Intercom block. Night-only behaviour can stay in the camera alarm schedule or move into Loxone logic.</p>';
 }
 
 sub page_logs {
-    for my $l (['worker', 'Worker (polls, reboots, UDP)'], ['alarmd', 'Alarm listener'], ['webui', 'Web UI']) {
+    for my $l (['worker', 'Worker (polls, reboots, UDP)'], ['alarmd', 'Alarm listener'], ['cloudd', 'Cloud poller'], ['webui', 'Web UI']) {
         my $f = "$lbplogdir/$l->[0].log";
         my @lines;
         if (open(my $fh, '<', $f)) { @lines = <$fh>; close $fh; }

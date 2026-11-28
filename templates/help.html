@@ -5,4 +5,5 @@
 <li><b>Firmware</b>: a camera is outdated when its version is lower than the target version set for its model in Settings, or - without a target - lower than the newest version found on your other cameras of the same model.</li>
 <li><b>Loxone</b>: UDP is sent only on change. 0 always means OK: <code>instar2lox.&lt;id&gt;.offline</code>, <code>.outdated</code>, <code>.alarm</code>, plus <code>offline_count</code> and <code>outdated_count</code>.</li>
 <li><b>Alarms</b>: cameras publish <code>instar/&lt;MAC&gt;/status/alarm/triggered</code> to the LoxBerry broker. The MQTT tab can write the broker settings into each camera.</li>
+<li><b>Cloud AI</b>: optional. Reads the INSTAR Cloud object detection of uploaded alarm videos and sends <code>instar2lox.&lt;id&gt;.person</code> (or <code>.vehicle</code>, <code>.animal</code>) only for verified objects. Needs an INSTAR Cloud account and "Alarm video to INSTAR Cloud" on in the cameras.</li>
 </ul>

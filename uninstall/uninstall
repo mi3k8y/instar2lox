@@ -2,4 +2,5 @@
 # Stop the alarm listener before the plugin is removed.
 PLUGIN=REPLACELBPPLUGINDIR
 if [ -f "$LBPDATA/$PLUGIN/alarmd.pid" ]; then kill "$(cat $LBPDATA/$PLUGIN/alarmd.pid)" 2>/dev/null || true; fi
+if [ -f "$LBPDATA/$PLUGIN/cloudd.pid" ]; then kill "$(cat $LBPDATA/$PLUGIN/cloudd.pid)" 2>/dev/null || true; fi
 exit 0

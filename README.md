@@ -25,6 +25,10 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 - **MQTT alarms** - writes the LoxBerry broker settings into the cameras, listens on `instar/#`,
   maps each camera by MQTT ID, client ID or MAC, and forwards alarms to Loxone as UDP pulses
   with a per-camera cool-down. Shows broker connection state, client IDs and duplicate IDs.
+- **Cloud AI (object detection)** - optional. Reads the INSTAR Cloud analysis of uploaded alarm videos
+  and sends `instar2lox.<id>.person` (and/or `.vehicle`, `.animal`) only for verified objects; cloud
+  false alarms (wind, rain, light) are never forwarded. Polls the cloud API, so no port forwarding is
+  needed. Arrives after upload and analysis (typically 20-60 s). Requires an INSTAR Cloud account.
 - **Loxone** - generated Virtual UDP Input template. UDP is sent only on change; 0 always means OK.
 
 ## UDP commands (Virtual UDP Input, default port 7088)
@@ -34,6 +38,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 | `instar2lox.<id>.offline` | 1 = camera not reachable |
 | `instar2lox.<id>.outdated` | 1 = firmware outdated |
 | `instar2lox.<id>.alarm` | alarm pulse, value = trigger (1-4 zone, 5 PIR, 6 sound, 7-10 zone + PIR) |
+| `instar2lox.<id>.person` | pulse 1 = INSTAR Cloud detected a person (also `.vehicle`, `.animal` if enabled) |
 | `instar2lox.offline_count` | number of offline cameras |
 | `instar2lox.outdated_count` | number of cameras with outdated firmware |
 
@@ -48,9 +53,9 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 
 ## Files
 
-- Config: `$LBPCONFIG/instar2lox/instar2lox.json` (mode 600, contains camera passwords)
+- Config: `$LBPCONFIG/instar2lox/instar2lox.json` (mode 600, contains camera and INSTAR Cloud passwords)
 - State: `$LBPDATA/instar2lox/`
-- Logs: `$LBPLOG/instar2lox/` (worker, alarmd, webui)
+- Logs: `$LBPLOG/instar2lox/` (worker, alarmd, cloudd, webui)
 
 ## Notes
 
@@ -61,7 +66,9 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 
 ## Changelog
 
-- **1.0.2** - New bulk setting "Link PIR with areas": an alarm is raised only when the PIR sensor and a motion detection area trigger together, which cuts false alarms.
+- **1.0.2** - New tab "Cloud AI": person / vehicle / animal detection from the INSTAR Cloud forwarded to Loxone, cloud false alarms filtered out.
+  New bulk setting "Link PIR with areas" (alarm only when PIR and a motion area trigger together).
+  Sensitivity can now also be set to 1 % and 5 %.
 - **1.0.1** - Alarms arriving right after a LoxBerry/broker restart are no longer reported as "unknown camera ID"; stale entries are hidden and the list can be cleared.
 - **1.0.0** - First public release.
 

@@ -18,6 +18,9 @@ our $STATE_FILE = "$lbpdatadir/state.json";
 our $ALARM_FILE = "$lbpdatadir/alarm_state.json";
 our $LOCK_FILE  = "$lbpdatadir/state.lock";
 our $PID_FILE   = "$lbpdatadir/alarmd.pid";
+our $CLOUD_PID  = "$lbpdatadir/cloudd.pid";
+our $CLOUD_FILE = "$lbpdatadir/cloud_state.json";
+our $CLOUD_API  = 'https://api.cloud.instar.de/api/v1';
 
 # Values sent to Loxone follow one rule: 0 = everything fine, so that the
 # default value of a Virtual Input after a Miniserver restart is "no problem".
@@ -38,6 +41,12 @@ my %DEFAULT_GLOBAL = (
     alarm_pulse_sec    => 2,
     alarm_cooldown_sec => 30,
     target_versions    => {},
+    cloud_enable       => 0,
+    cloud_user         => '',
+    cloud_pass         => '',
+    cloud_poll_sec     => 15,
+    cloud_objects      => 'person',
+    cloud_map          => {},
 );
 
 # --------------------------------------------------------------------------
@@ -533,6 +542,8 @@ sub sched_value {
 }
 
 my @ONOFF = (on => 'on', off => 'off');
+# Camera range is 1-100 (0 is not accepted); "off" is the separate on/off setting.
+my @SENS  = (map { ($_ => "$_ %") } 1, 5, map { $_ * 10 } 1 .. 10);
 my @ONE0  = (1 => 'on', 0 => 'off');
 my @SCHED = (always => 'always', (map { my ($f, $t) = @$_; ("$f-$t" => sprintf('%02d:00 - %02d:00', $f, $t)) }
              [18, 6], [19, 6], [20, 6], [21, 6], [22, 6], [18, 7], [20, 7], [22, 5], [8, 18]), never => 'never (alarm off)');
@@ -564,7 +575,7 @@ our @BULK = (
         get => 'cmd=getmdattr', var => "m${n}_enable", opts => [@ONE0],
         set => sub { ("cmd=setmdattr&-name=$n&-enable=" . _u($_[0])) } } } 1 .. 4),
     { key => 'mdsens', label => 'Motion sensitivity', group => 'Detection', hint => 'all 4 zones',
-      get => 'cmd=getmdattr', opts => [map { ($_ * 10 => ($_ * 10) . ' %') } 1 .. 10],
+      get => 'cmd=getmdattr', opts => [@SENS],
       var => sub { my $v = shift; my %u = map { $_ => 1 } grep { defined } map { $v->{"m${_}_sensitivity"} } 1 .. 4;
                    return keys %u == 1 ? (keys %u)[0] : (keys %u ? 'mixed' : undef) },
       set => sub { my $x = _u($_[0]); map { "cmd=setmdattr&-name=$_&-s=$x" } 1 .. 4 } },
@@ -579,7 +590,7 @@ our @BULK = (
     { key => 'audio', label => 'Sound detection', group => 'Detection', get => 'cmd=getaudioalarmattr', var => 'aa_enable', opts => [@ONE0],
       set => sub { ("cmd=setaudioalarmattr&-aa_enable=" . _u($_[0])) } },
     { key => 'audiosens', label => 'Sound sensitivity', group => 'Detection', get => 'cmd=getaudioalarmattr', var => 'aa_value',
-      opts => [map { ($_ * 10 => ($_ * 10) . ' %') } 1 .. 10], set => sub { ("cmd=setaudioalarmattr&-aa_value=" . _u($_[0])) } },
+      opts => [@SENS], set => sub { ("cmd=setaudioalarmattr&-aa_value=" . _u($_[0])) } },
 
     # ---- SD card
     _mdalarm('record', 'Alarm video to SD card', 'SD card', 'record'),
@@ -738,43 +749,162 @@ sub broker_details {
     return $d || {};
 }
 
-sub alarmd_pid {
-    return 0 unless -f $PID_FILE;
-    open(my $fh, '<', $PID_FILE) or return 0;
+# --------------------------------------------------------------------------
+# Background daemons (alarmd = MQTT listener, cloudd = INSTAR Cloud poller)
+# --------------------------------------------------------------------------
+
+sub _pid_of {
+    my ($f) = @_;
+    return 0 unless -f $f;
+    open(my $fh, '<', $f) or return 0;
     my $pid = <$fh>; close $fh;
     $pid = int($pid // 0);
     return ($pid && kill(0, $pid)) ? $pid : 0;
 }
 
-sub start_alarmd {
-    return 1 if alarmd_pid();
-    my $script = "$lbpbindir/alarmd.pl";
+sub _start_daemon {
+    my ($name, $pidsub) = @_;
+    return 1 if $pidsub->();
     my $pid = fork();
     return 0 unless defined $pid;
     if ($pid == 0) {
         POSIX::setsid();
         # Keep STDERR in the log, so a crash at start (missing module, broker
-        # error) is visible in the Logs tab instead of disappearing.
-        open(STDIN, '<', '/dev/null'); open(STDOUT, '>>', "$lbplogdir/alarmd.log"); open(STDERR, '>>', "$lbplogdir/alarmd.log");
-        exec('/usr/bin/perl', $script) or POSIX::_exit(1);
+        # error) is visible in the web UI instead of disappearing.
+        open(STDIN, '<', '/dev/null'); open(STDOUT, '>>', "$lbplogdir/$name.log"); open(STDERR, '>>', "$lbplogdir/$name.log");
+        exec('/usr/bin/perl', "$lbpbindir/$name.pl") or POSIX::_exit(1);
     }
-    # Give it a moment and confirm it is alive.
-    for (1 .. 6) { select(undef, undef, undef, 0.5); return 1 if alarmd_pid(); }
+    for (1 .. 6) { select(undef, undef, undef, 0.5); return 1 if $pidsub->(); }
     return 0;
 }
 
-sub alarmd_log_tail {
-    my ($n) = @_;
-    open(my $fh, '<', "$lbplogdir/alarmd.log") or return '';
+sub log_tail {
+    my ($name, $n) = @_;
+    open(my $fh, '<', "$lbplogdir/$name.log") or return '';
     my @l = <$fh>; close $fh;
     @l = @l[-$n .. -1] if @l > $n;
     return join('', @l);
 }
 
-sub stop_alarmd {
-    my $pid = alarmd_pid() or return 1;
-    kill('TERM', $pid);
-    return 1;
+sub alarmd_pid      { return _pid_of($PID_FILE); }
+sub start_alarmd    { return _start_daemon('alarmd', \&alarmd_pid); }
+sub stop_alarmd     { my $p = alarmd_pid() or return 1; kill('TERM', $p); return 1; }
+sub alarmd_log_tail { return log_tail('alarmd', $_[0]); }
+
+sub cloudd_pid      { return _pid_of($CLOUD_PID); }
+sub start_cloudd    { return _start_daemon('cloudd', \&cloudd_pid); }
+sub stop_cloudd     { my $p = cloudd_pid() or return 1; kill('TERM', $p); return 1; }
+
+# --------------------------------------------------------------------------
+# INSTAR Cloud API (object detection of uploaded alarm videos)
+# Token: GET /token?username&password (valid ~2 h)
+# Alarms: GET /alarm/list?token&page_no&page_size -> data.alarmList[]
+#   { alarm_id, start, cam_id, name, is_falsealarm, object, ... }
+# object is a bit mask: 1 person, 2 vehicle, 4 animal; 0 unknown, -2 no detection.
+# --------------------------------------------------------------------------
+
+our @CLOUD_OBJECTS = (['person', 1, 'Person'], ['vehicle', 2, 'Vehicle'], ['animal', 4, 'Animal']);
+
+sub cloud_http {
+    my ($path, $params) = @_;
+    require LWP::UserAgent;
+    my $url = "$CLOUD_API/$path?" . join('&', map { "$_=" . urlenc($params->{$_}) } sort keys %$params);
+    my $ua = LWP::UserAgent->new(timeout => 15);
+    $ua->agent('instar2lox');
+    my $res = $ua->get($url);
+    my $d = eval { decode_json($res->decoded_content // '') };
+    if (ref $d eq 'HASH' && defined $d->{status}) {
+        return (1, $d->{data} || {}, '') if $d->{status} == 0;
+        return (0, undef, ($d->{message} || 'error') . " (status $d->{status})");
+    }
+    return (0, undef, 'HTTP ' . $res->status_line) unless $res->is_success;
+    return (0, undef, 'unexpected answer from INSTAR Cloud');
+}
+
+# $cs is the cloud state hash (token is cached there).
+sub cloud_token {
+    my ($c, $cs, $force) = @_;
+    my $g = $c->{global};
+    return (0, 'INSTAR Cloud login not set') unless length($g->{cloud_user}) && length($g->{cloud_pass});
+    if (!$force && $cs->{token} && ($cs->{token_user} // '') eq $g->{cloud_user} && ($cs->{token_exp} // 0) - time() > 300) {
+        return (1, $cs->{token});
+    }
+    my ($ok, $d, $e) = cloud_http('token', { username => $g->{cloud_user}, password => $g->{cloud_pass} });
+    return (0, "Cloud login failed: $e") unless $ok && $d->{token};
+    $cs->{token}      = $d->{token};
+    $cs->{token_exp}  = $d->{token_expiration_time} || time() + 7200;
+    $cs->{token_user} = $g->{cloud_user};
+    return (1, $cs->{token});
+}
+
+# Newest alarms (any order handled). Returns (ok, [alarms], error).
+sub cloud_alarms {
+    my ($c, $cs, $size) = @_;
+    $size ||= 50;
+    my ($ok, $tok) = cloud_token($c, $cs);
+    return (0, undef, $tok) unless $ok;
+    my ($ok2, $d, $e) = cloud_http('alarm/list', { token => $tok, page_no => 1, page_size => $size });
+    unless ($ok2) {    # token may have been revoked - log in again once
+        ($ok, $tok) = cloud_token($c, $cs, 1);
+        return (0, undef, $tok) unless $ok;
+        ($ok2, $d, $e) = cloud_http('alarm/list', { token => $tok, page_no => 1, page_size => $size });
+    }
+    return (0, undef, "Cloud alarm list: $e") unless $ok2;
+    my $list = $d->{alarmList} || [];
+    # If the API returns the oldest alarms first, the newest are on the last page.
+    my $pages = $d->{totalPages} || 1;
+    if ($pages > 1 && @$list > 1 && ($list->[0]{alarm_id} // 0) < ($list->[-1]{alarm_id} // 0)) {
+        my ($ok3, $d3) = cloud_http('alarm/list', { token => $tok, page_no => $pages, page_size => $size });
+        my ($ok4, $d4) = cloud_http('alarm/list', { token => $tok, page_no => $pages - 1, page_size => $size });
+        $list = [ @{ $ok4 ? $d4->{alarmList} || [] : [] }, @{ $ok3 ? $d3->{alarmList} || [] : [] } ];
+    }
+    return (1, $list, '');
+}
+
+sub cloud_object_keys {
+    my ($o) = @_;
+    return () if !defined $o || $o !~ /^-?\d+$/ || $o < 1;
+    return map { $_->[0] } grep { $o & $_->[1] } @CLOUD_OBJECTS;
+}
+
+sub cloud_object_text {
+    my ($o) = @_;
+    return 'not analysed' if !defined $o || $o eq '' || $o == -2;
+    return 'unknown object' if $o == 0;
+    my %lbl = map { ($_->[0] => $_->[2]) } @CLOUD_OBJECTS;
+    return join(' + ', map { $lbl{$_} } cloud_object_keys($o)) || "object $o";
+}
+
+sub cloud_wanted {
+    my ($c) = @_;
+    my %w = map { ($_ => 1) } grep { length } split /[,\s]+/, ($c->{global}{cloud_objects} // '');
+    return grep { $w{$_} } map { $_->[0] } @CLOUD_OBJECTS;
+}
+
+# Best guess of the local camera for a cloud camera name ("cam71913-Vchod").
+sub cloud_guess {
+    my ($c, $name) = @_;
+    my $n = slug($name);
+    return '' unless length $n;
+    my @hit;
+    for my $cam (@{ $c->{cameras} }) {
+        my %k = map { (slug($_) => 1) } grep { defined && length } ($cam->{name}, $cam->{mqtt_id}, $cam->{id});
+        for my $k (keys %k) {
+            next if length($k) < 4;
+            if (index($n, $k) >= 0 || index($k, $n) >= 0) { push @hit, $cam->{id}; last; }
+        }
+    }
+    return @hit == 1 ? $hit[0] : '';
+}
+
+# UDP key of a cloud camera: mapped local camera id, '' = ignored.
+sub cloud_target {
+    my ($c, $cam_id, $name) = @_;
+    my $m = $c->{global}{cloud_map}{$cam_id} // '';
+    return '' if $m eq '-';
+    return $m if length $m && find_cam($c, $m);
+    my $g = cloud_guess($c, $name);
+    return length $g ? $g : 'cloud' . int($cam_id // 0);
 }
 
 1;

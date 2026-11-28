@@ -4,7 +4,7 @@
 #  2. Every <check_interval_min> polls all cameras (online state, versions).
 #  3. Sends UDP to the Miniserver ONLY when a value changes
 #     (offline / outdated per camera, plus counters).
-#  4. Keeps the MQTT alarm listener (alarmd.pl) running.
+#  4. Keeps the MQTT alarm listener (alarmd.pl) and the cloud poller (cloudd.pl) running.
 #
 # Usage: worker.pl            normal cron run
 #        worker.pl --force    poll all cameras now and resend every value
@@ -38,6 +38,14 @@ if ($c->{global}{alarm_enable}) {
     }
 } else {
     Instar2Lox::stop_alarmd() if Instar2Lox::alarmd_pid();
+}
+if ($c->{global}{cloud_enable}) {
+    unless (Instar2Lox::cloudd_pid()) {
+        if (Instar2Lox::start_cloudd()) { LOGOK("Cloud poller was not running - started"); }
+        else                            { LOGERR("Cloud poller could not be started - see cloudd log"); }
+    }
+} else {
+    Instar2Lox::stop_cloudd() if Instar2Lox::cloudd_pid();
 }
 
 exit 0 unless @{ $c->{cameras} };
