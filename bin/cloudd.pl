@@ -81,13 +81,15 @@ sub poll {
         my $cc  = $cs->{cams}{$cid} ||= {};
         $cc->{name} = $al->{name} // '';
         $cc->{last} = $al->{start} // '';
+        $cc->{od}   = $al->{object_detection} if defined $al->{object_detection};
         next if $done->{$aid};
         if ($baseline) { $done->{$aid} = $now; next; }
         $seen->{$aid} //= $now;
         my $obj   = $al->{object} // -2;
         my $false = $al->{is_falsealarm} ? 1 : 0;
         # Wait for the cloud analysis unless it already decided.
-        next if !$false && $obj < 1 && $now - $seen->{$aid} < $WAIT_ANALYSIS;
+        # (no waiting when object detection is off for this camera in the cloud)
+        next if !$false && $obj < 1 && ($al->{object_detection} // 1) && $now - $seen->{$aid} < $WAIT_ANALYSIS;
         $done->{$aid} = $now;
         delete $seen->{$aid};
         my $tgt = Instar2Lox::cloud_target($c, $cid, $cc->{name});

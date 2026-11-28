@@ -737,15 +737,21 @@ sub page_cloud {
     if (!%cams) {
         print '<p class="i2l-hint">No cloud camera seen yet. Use <b>Test connection</b> - cameras appear here with their first alarm in the cloud.</p>';
     } else {
-        my @opts = ('' => 'automatic', '-' => 'ignore', map { ($_->{id} => "$_->{name} ($_->{ip})" . (length $_->{mqtt_id} ? " - $_->{mqtt_id}" : '')) } @{ $c->{cameras} });
+        my $bl = Instar2Lox::broker_log_info();
+        my @opts = ('' => 'automatic', '-' => 'ignore', map {
+            my $cid = $bl->{by_ip}{ $_->{ip} }{client_id} // '';
+            my $tag = length $_->{mqtt_id} ? $_->{mqtt_id} : $cid;
+            ($_->{id} => (length $tag ? "$tag - " : '') . "$_->{name} ($_->{ip})")
+        } @{ $c->{cameras} });
         print qq{<form method="post" action="index.cgi" data-ajax="false"><input type="hidden" name="action" value="save_cloud_map">};
-        print '<table class="i2l-tab"><tr><th>Cloud camera</th><th>Last cloud alarm</th><th>Plugin camera</th><th>Loxone input</th><th>Detected</th></tr>';
+        print '<table class="i2l-tab"><tr><th>Cloud camera</th><th>Last cloud alarm</th><th>Object detection</th><th>Plugin camera</th><th>Loxone input</th><th>Detected</th></tr>';
         for my $cid (sort { ($cams{$a}{name} // '') cmp ($cams{$b}{name} // '') } keys %cams) {
             my $cc  = $cams{$cid};
             my $tgt = Instar2Lox::cloud_target($c, $cid, $cc->{name});
             my $cnt = join(', ', map { ($cc->{"count_$_->[0]"} // 0) . 'x ' . lc($_->[2]) } grep { $cc->{"count_$_->[0]"} } @Instar2Lox::CLOUD_OBJECTS);
             $cnt .= ($cnt ? ', ' : '') . "$cc->{count_false}x false alarm" if $cc->{count_false};
             print '<tr><td><b>' . H($cc->{name}) . '</b><br><small>ID ' . H($cid) . '</small></td><td>' . H($cc->{last} // '-') . '</td><td>'
+                . (!defined $cc->{od} ? '-' : $cc->{od} ? '<span class="b green">on</span>' : '<span class="b red">off</span><br><small>enable it for this camera in the INSTAR Cloud</small>') . '</td><td>'
                 . sel("map_$cid", $g->{cloud_map}{$cid} // '', @opts) . '</td><td>'
                 . (length $tgt ? '<code>' . $pre . '.' . H($tgt) . '.person</code>' . ($tgt =~ /^cloud\d+$/ ? '<br><small>not assigned - pick the camera</small>' : '') : '<small>ignored</small>')
                 . '</td><td><small>' . ($cnt || '-') . '</small></td></tr>';
