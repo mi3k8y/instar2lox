@@ -56,6 +56,21 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 4. Cameras: **Search network for cameras** -> **Add all**.
 5. MQTT & Alarms: **Configure all cameras** (requires the LoxBerry MQTT broker).
 6. Loxone: download the VIU template, import it in Loxone Config.
+7. Optional: set up Cloud AI (see below).
+
+## Cloud AI (optional)
+
+1. Add the cameras in your INSTAR Cloud account; enable False-Alarm-Detection
+   ("Enabled incl. Rain-Detection" for outdoor cameras) and object detection.
+2. Bulk settings -> Notifications -> **Alarm video to INSTAR Cloud** = on.
+3. Cloud AI tab: enter the INSTAR Cloud login, choose Person / Vehicle / Animal, add watched licence
+   plates (`1AB2345 = car`), save, then **Test connection**.
+4. Assign every cloud camera to its plugin camera and download the new VIU template.
+
+The cloud result arrives after upload and analysis (typically 20-60 s); use `.alarm` (MQTT) for the
+immediate tablet pop-up and `.person` / `.plate.<name>` where a verified result matters.
+An area used only for licence plate recordings can be excluded from `.alarm` under
+Cameras -> Edit -> **Alarms to Loxone**.
 
 ## Files
 
