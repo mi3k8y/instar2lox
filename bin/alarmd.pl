@@ -139,6 +139,14 @@ sub on_message {
     }
     return unless $val > 0;
     save_alarm($cam->{id}, $val, $topic);
+    # Areas not forwarded for this camera (e.g. a road area used only for
+    # licence plate recordings in the cloud) are counted but not sent.
+    unless (Instar2Lox::alarm_forwarded($cam, $val)) {
+        my $as = Instar2Lox::load_json($Instar2Lox::ALARM_FILE, {});
+        $as->{cams}{ $cam->{id} }{filtered}++;
+        Instar2Lox::save_json_atomic($Instar2Lox::ALARM_FILE, $as);
+        return;
+    }
     # Cooldown: a camera that triggers every few seconds (tree, insects, rain)
     # must not make the Intercom ring non-stop. Alarms are still counted.
     my $cd = $c->{global}{alarm_cooldown_sec} // 30;

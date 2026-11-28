@@ -718,6 +718,37 @@ sub trigger_text {
     return defined $v && $t{$v} ? $t{$v} : 'trigger ' . ($v // '?');
 }
 
+# Alarm sources a camera can report: trigger 1-4 = area, 7-10 = area 1-4 + PIR,
+# 5 = PIR / alarm input, 6 = sound. Per camera, alarm_fwd lists the sources that
+# are sent to Loxone (undefined = all). Example: an area only used for licence
+# plate recordings in the cloud is not forwarded as an alarm.
+our @ALARM_SOURCES = ([1, 'Area 1'], [2, 'Area 2'], [3, 'Area 3'], [4, 'Area 4'], [5, 'PIR / alarm input alone'], [6, 'Sound']);
+
+sub alarm_source {
+    my ($v) = @_;
+    return 0 unless defined $v && $v =~ /^\d+$/;
+    return $v - 6 if $v >= 7 && $v <= 10;
+    return $v;
+}
+
+sub alarm_forwarded {
+    my ($cam, $v) = @_;
+    my $f = $cam->{alarm_fwd};
+    return 1 unless ref $f eq 'ARRAY';
+    my $src = alarm_source($v);
+    return 1 if $src == 99 || $src == 0;    # test alarm / unknown code: always
+    return scalar grep { $_ == $src } @$f;
+}
+
+sub alarm_fwd_text {
+    my ($cam) = @_;
+    my $f = $cam->{alarm_fwd};
+    return 'all' unless ref $f eq 'ARRAY';
+    my %on = map { ($_ => 1) } @$f;
+    return 'none' unless %on;
+    return join(', ', map { $_->[1] } grep { $on{ $_->[0] } } @ALARM_SOURCES);
+}
+
 # All IDs under which a camera may appear as 2nd topic level, upper-case:
 # manual MQTT ID, MQTT client ID (from the broker log), MAC without colons.
 # Full HD firmwares differ in which one they use, so all are accepted.

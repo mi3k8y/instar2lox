@@ -100,6 +100,10 @@ if ($action eq 'save_cam') {
             user    => P('user'),
             pass    => (P('pass') ne '' ? P('pass') : (P('clear_pass') eq '1' ? '' : $old_pass)),
             mqtt_id => uc(P('mqtt_id') =~ s/[^A-Za-z0-9_\-]//gr),
+            alarm_fwd => do {
+                my @f = grep { P("fwd_$_") eq '1' } map { $_->[0] } @Instar2Lox::ALARM_SOURCES;
+                @f == @Instar2Lox::ALARM_SOURCES ? undef : \@f;
+            },
             monitor => P('monitor') eq '0' ? 0 : 1,
             reboot  => {
                 mode   => P('r_mode') || 'off',
@@ -517,6 +521,10 @@ sub page_edit {
         . (length($cam->{pass} // '') ? 'own password stored - leave empty to keep, ' . sel('clear_pass', '0', 0 => 'keep', 1 => 'remove (use common)') : 'empty = common password') . '</td></tr>';
     print '<tr><td>MQTT ID</td><td><input name="mqtt_id" value="' . H($cam->{mqtt_id}) . '" data-role="none"></td><td>second level of the alarm topic. Empty = camera MAC'
         . ($mac ? ' (<code>' . H(Instar2Lox::mac_id($mac)) . '</code>)' : ' (read automatically)') . '</td></tr>';
+    my %fwd = ref $cam->{alarm_fwd} eq 'ARRAY' ? map { ($_ => 1) } @{ $cam->{alarm_fwd} } : map { ($_->[0] => 1) } @Instar2Lox::ALARM_SOURCES;
+    print '<tr><td>Alarms to Loxone</td><td>' . join('<br>', map { '<label><input type="checkbox" name="fwd_' . $_->[0] . '" value="1" data-role="none"' . ($fwd{ $_->[0] } ? ' checked' : '') . '> ' . $_->[1] . '</label>' } @Instar2Lox::ALARM_SOURCES)
+        . '</td><td>which alarm areas are sent as <code>.alarm</code> to Loxone. Unchecked areas still record and upload to the INSTAR Cloud '
+        . '(e.g. a road area used only for licence plate recognition), but do not raise an alarm in Loxone. "Area + PIR" counts as the area.</td></tr>';
     print '<tr><td>Monitoring</td><td>' . sel('monitor', $cam->{monitor} ? 1 : 0, 1 => 'yes', 0 => 'no') . '</td><td>offline / firmware check</td></tr>';
     print '<tr><td>Automatic reboot</td><td colspan="2">' . schedule_fields($cam->{reboot}) . '</td></tr>';
     print '</table>';
@@ -649,7 +657,7 @@ sub page_mqtt {
         print '<td><code>' . H($tid || '?') . '</code></td>';
         print '<td>' . ($t ? Instar2Lox::fmt_time($t->{last}) . '<br><small>' . H($t->{count}) . ' msgs</small>' : '-') . '</td>';
         my $flood = $ae && ($ae->{suppressed} // 0) > 20;
-        print '<td>' . ($ae ? Instar2Lox::fmt_time($ae->{last}) . '<br><small>' . H(Instar2Lox::trigger_text($ae->{val})) . "<br>$ae->{count}x detected, " . ($ae->{sent} // 0) . 'x sent to Loxone</small>'
+        print '<td>' . ($ae ? Instar2Lox::fmt_time($ae->{last}) . '<br><small>' . H(Instar2Lox::trigger_text($ae->{val})) . "<br>$ae->{count}x detected, " . ($ae->{sent} // 0) . 'x sent to Loxone' . ($ae->{filtered} ? ", $ae->{filtered}x filtered (area not forwarded)" : '') . '</small>'
             . ($flood ? '<br><span class="b amber">very frequent</span>' : '') : '-') . '</td>';
         my $rejected_recent = $bi->{rejected} && (!$bi->{connected} || $bi->{rejected} gt $bi->{connected});
         my $gone = length $cid && $bl->{gone}{$cid} && (!$bi->{connected} || $bl->{gone}{$cid} gt $bi->{connected});

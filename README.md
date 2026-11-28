@@ -24,7 +24,8 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
   and highlights differences.
 - **MQTT alarms** - writes the LoxBerry broker settings into the cameras, listens on `instar/#`,
   maps each camera by MQTT ID, client ID or MAC, and forwards alarms to Loxone as UDP pulses
-  with a per-camera cool-down. Shows broker connection state, client IDs and duplicate IDs.
+  with a per-camera cool-down. Per camera you choose which alarm areas are forwarded (e.g. a road area
+  used only for licence plate recordings in the cloud does not raise an alarm in Loxone). Shows broker connection state, client IDs and duplicate IDs.
 - **Cloud AI (object detection)** - optional. Reads the INSTAR Cloud analysis of uploaded alarm videos
   and sends `instar2lox.<id>.person` (and/or `.vehicle`, `.animal`) only for verified objects; cloud
   false alarms (wind, rain, light) are never forwarded. Polls the cloud API, so no port forwarding is
@@ -72,7 +73,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 
 - **1.0.2** - New tab "Cloud AI": person / vehicle / animal detection and watched licence plates from the INSTAR Cloud forwarded to Loxone, cloud false alarms filtered out.
   New bulk setting "Link PIR with areas" (alarm only when PIR and a motion area trigger together).
-  Sensitivity can now also be set to 1 % and 5 %.
+  Sensitivity can now also be set to 1 % and 5 %. Per camera: choose which alarm areas are sent to Loxone.
 - **1.0.1** - Alarms arriving right after a LoxBerry/broker restart are no longer reported as "unknown camera ID"; stale entries are hidden and the list can be cleared.
 - **1.0.0** - First public release.
 
