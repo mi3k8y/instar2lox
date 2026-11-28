@@ -61,6 +61,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 
 ## Changelog
 
+- **1.0.2** - New bulk setting "Link PIR with areas": an alarm is raised only when the PIR sensor and a motion detection area trigger together, which cuts false alarms.
 - **1.0.1** - Alarms arriving right after a LoxBerry/broker restart are no longer reported as "unknown camera ID"; stale entries are hidden and the list can be cleared.
 - **1.0.0** - First public release.
 
