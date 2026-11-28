@@ -239,6 +239,15 @@ sub fetch_info {
             $info{networktype} = $n->{networktype} if $n->{networktype};
         }
     }
+    # Detection state, for the "active areas vs. forwarded areas" check.
+    my ($ok3, $m) = cgi_call($c, $cam, 'cmd=getmdattr');
+    if ($ok3 && defined $m->{m1_enable}) {
+        $info{areas} = join(',', grep { ($m->{"m${_}_enable"} // '0') eq '1' } 1 .. 4);
+    }
+    my ($ok4, $pv) = cgi_call($c, $cam, 'cmd=getpirattr');
+    $info{pir} = $pv->{pir_enable} if $ok4 && defined $pv->{pir_enable};
+    my ($ok5, $lv) = cgi_call($c, $cam, 'cmd=getmdalarm&-aname=type');
+    $info{pirlink} = $lv->{md_alarm_type} if $ok5 && defined $lv->{md_alarm_type};
     return (1, \%info, '');
 }
 
@@ -747,6 +756,23 @@ sub alarm_fwd_text {
     my %on = map { ($_ => 1) } @$f;
     return 'none' unless %on;
     return join(', ', map { $_->[1] } grep { $on{ $_->[0] } } @ALARM_SOURCES);
+}
+
+# Compares the areas active in the camera with the areas forwarded to Loxone.
+# Returns a list of warnings (empty = consistent or camera state unknown).
+sub area_mismatch {
+    my ($cam, $info) = @_;
+    return () unless $info && defined $info->{areas};
+    my %act = map { ($_ => 1) } grep { length } split /,/, $info->{areas};
+    my $f = $cam->{alarm_fwd};
+    my %fwd = ref $f eq 'ARRAY' ? map { ($_ => 1) } @$f : map { ($_ => 1) } 1 .. 6;
+    my @w;
+    my @dead = grep { $fwd{$_} && !$act{$_} } 1 .. 4;
+    my @mute = grep { $act{$_} && !$fwd{$_} } 1 .. 4;
+    push @w, 'area ' . join(', ', @dead) . ' set to Loxone but not active in the camera (never triggers)' if @dead && ref $f eq 'ARRAY';
+    push @w, 'area ' . join(', ', @mute) . ' active in the camera but not sent to Loxone' if @mute;
+    push @w, 'no area active in the camera' unless %act;
+    return @w;
 }
 
 # All IDs under which a camera may appear as 2nd topic level, upper-case:

@@ -441,7 +441,17 @@ sub page_cams {
         print '<p>No cameras yet. Set the common camera login under <a href="index.cgi?page=settings">Settings</a>, then use <b>Search network for cameras</b>.</p>' unless @new;
         return;
     }
-    print '<table class="i2l-tab"><tr><th>Camera</th><th>Status</th><th>Model</th><th>Firmware</th><th>WebUI</th><th>Up since</th><th>SD</th><th>Reboot plan</th><th>Last alarm</th><th></th></tr>';
+    my @mm;
+    for my $cam (@{ $c->{cameras} }) {
+        my @w = Instar2Lox::area_mismatch($cam, $st->{cams}{ $cam->{id} }{info});
+        push @mm, '<li><b>' . H($cam->{name}) . ' (' . H($cam->{ip}) . ')</b>: ' . H(join('; ', @w)) . '</li>' if @w;
+    }
+    if (@mm) {
+        print '<div class="i2l-msg err"><b>Alarm areas: camera and LoxBerry settings differ</b><ul style="margin:4px 0 0 18px;padding:0">' . join('', @mm)
+            . '</ul><small>Set the areas in the camera web interface (Alarm &rarr; Areas) or the forwarded areas under Edit &rarr; Alarms to Loxone. '
+            . 'An area that is intentionally only used for cloud recordings (licence plates) can stay as it is.</small></div>';
+    }
+    print '<table class="i2l-tab"><tr><th>Camera</th><th>Status</th><th>Model</th><th>Firmware</th><th>WebUI</th><th>Up since</th><th>SD</th><th>Reboot plan</th><th>Alarm areas</th><th>Last alarm</th><th></th></tr>';
     for my $cam (@{ $c->{cameras} }) {
         my $s = $st->{cams}{ $cam->{id} } || {};
         my $i = $s->{info} || {};
@@ -464,7 +474,7 @@ sub page_cams {
         print '<tr>';
         print '<td><b>' . H($cam->{name}) . qq{</b><br><small><a href="$web" target="_blank">} . H($cam->{ip}) . '</a> &middot; ' . H($cam->{id}) . '</small></td>';
         print "<td>$status</td><td>" . H($i->{model} // '-') . "</td><td>$fw</td><td>" . H($i->{webVersion} // '-') . '</td>';
-        print '<td>' . H($i->{startdate} // '-') . "</td><td>$sd</td><td>$rb</td><td>$alarm</td>";
+        print '<td>' . H($i->{startdate} // '-') . "</td><td>$sd</td><td>$rb</td><td>" . areas_cell($cam, $i) . "</td><td>$alarm</td>";
         print '<td class="act">' . btn('refresh', 'Refresh', { id => $cam->{id} })
             . qq{<a class="i2l-btn" href="index.cgi?page=edit&amp;id=} . H($cam->{id}) . '" data-ajax="false">Edit</a>'
             . btn('reboot', 'Reboot', { id => $cam->{id} }, "Reboot $cam->{name} now?") . '</td>';
@@ -500,6 +510,19 @@ sub schedule_fields {
          . ':' . sel('r_minute', $r->{minute}, map { ($_ => sprintf('%02d', $_)) } grep { $_ % 5 == 0 } 0 .. 55);
 }
 
+sub areas_cell {
+    my ($cam, $i) = @_;
+    return '<small>not read yet</small>' unless $i && defined $i->{areas};
+    my $txt = 'camera: ' . (length $i->{areas} ? H($i->{areas}) : 'none');
+    $txt .= ' &middot; PIR ' . ($i->{pir} eq '1' ? 'on' : 'off') if defined $i->{pir};
+    $txt .= ' &middot; linked' if ($i->{pirlink} // '') eq 'on';
+    my $f = $cam->{alarm_fwd};
+    $txt .= '<br>Loxone: ' . (ref $f eq 'ARRAY' ? H(join(',', grep { $_ <= 4 } @$f) || 'none') . (grep({ $_ == 5 } @$f) ? ', PIR' : '') . (grep({ $_ == 6 } @$f) ? ', sound' : '') : 'all');
+    my @w = Instar2Lox::area_mismatch($cam, $i);
+    $txt .= '<br><span class="b amber" title="' . H(join('; ', @w)) . '">mismatch</span>' if @w;
+    return "<small>$txt</small>";
+}
+
 sub page_edit {
     my $cam = $id ne '' ? Instar2Lox::find_cam($c, $id) : undef;
     if (@err && !$cam) {
@@ -524,7 +547,8 @@ sub page_edit {
     my %fwd = ref $cam->{alarm_fwd} eq 'ARRAY' ? map { ($_ => 1) } @{ $cam->{alarm_fwd} } : map { ($_->[0] => 1) } @Instar2Lox::ALARM_SOURCES;
     print '<tr><td>Alarms to Loxone</td><td>' . join('<br>', map { '<label><input type="checkbox" name="fwd_' . $_->[0] . '" value="1" data-role="none"' . ($fwd{ $_->[0] } ? ' checked' : '') . '> ' . $_->[1] . '</label>' } @Instar2Lox::ALARM_SOURCES)
         . '</td><td>which alarm areas are sent as <code>.alarm</code> to Loxone. Unchecked areas still record and upload to the INSTAR Cloud '
-        . '(e.g. a road area used only for licence plate recognition), but do not raise an alarm in Loxone. "Area + PIR" counts as the area.</td></tr>';
+        . '(e.g. a road area used only for licence plate recognition), but do not raise an alarm in Loxone. "Area + PIR" counts as the area.'
+        . (defined(($st->{cams}{ $cam->{id} // '' }{info} || {})->{areas}) ? '<br>Active in the camera now: <b>area ' . H($st->{cams}{ $cam->{id} }{info}{areas} || 'none') . '</b>' : '') . '</td></tr>';
     print '<tr><td>Monitoring</td><td>' . sel('monitor', $cam->{monitor} ? 1 : 0, 1 => 'yes', 0 => 'no') . '</td><td>offline / firmware check</td></tr>';
     print '<tr><td>Automatic reboot</td><td colspan="2">' . schedule_fields($cam->{reboot}) . '</td></tr>';
     print '</table>';
