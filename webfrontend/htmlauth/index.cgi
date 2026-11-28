@@ -62,6 +62,11 @@ if ($action eq 'download_viu') {
             }
         }
     }
+    if ($c->{global}{cloud_enable}) {
+        for my $w (@{ $c->{global}{cloud_plates} || [] }) {
+            $xml .= qq{  <VirtualInUdpCmd Title="Plate $w->{plate}" Comment="Pulse 1 = INSTAR Cloud recognised $w->{plate}" Address="" Check="$pre.plate.$w->{name}=\\v"$attrs/>\n};
+        }
+    }
     $xml .= "</VirtualInUdp>\n";
     binmode(STDOUT, ':encoding(UTF-8)');
     print "Content-Type: application/xml; charset=utf-8\n";
@@ -307,6 +312,7 @@ elsif ($action eq 'save_cloud') {
     $g->{cloud_pass}     = '' if P('cloud_clear') eq '1';
     $g->{cloud_poll_sec} = int(P('cloud_poll_sec') || 15);
     $g->{cloud_poll_sec} = 10 if $g->{cloud_poll_sec} < 10;
+    $g->{cloud_plates}   = Instar2Lox::plates_parse(P('cloud_plates'));
     $g->{cloud_objects}  = join(',', grep { P("obj_$_") eq '1' } map { $_->[0] } @Instar2Lox::CLOUD_OBJECTS);
     Instar2Lox::save_cfg($c);
     if ($g->{cloud_enable} && !(length $g->{cloud_user} && length $g->{cloud_pass})) {
@@ -714,6 +720,9 @@ sub page_cloud {
     print '<tr><td>Poll every</td><td>' . sel('cloud_poll_sec', $g->{cloud_poll_sec}, map { ($_ => "$_ s") } 10, 15, 30, 60) . '</td><td></td></tr>';
     print '<tr><td>Send to Loxone</td><td>' . join(' ', map { '<label><input type="checkbox" name="obj_' . $_->[0] . '" value="1" data-role="none"' . ($want{ $_->[0] } ? ' checked' : '') . '> ' . $_->[2] . '</label>' } @Instar2Lox::CLOUD_OBJECTS)
         . '</td><td>cloud false alarms are never sent</td></tr>';
+    print '<tr><td>Watched licence plates</td><td><textarea name="cloud_plates" rows="4" cols="32" data-role="none" placeholder="1AB2345 = tesla">' . H(Instar2Lox::plates_text($c)) . '</textarea></td>'
+        . '<td>one per line: <code>PLATE = name</code>. Loxone gets <code>' . $pre . '.plate.&lt;name&gt;=1</code> when the cloud recognises that plate. '
+        . 'Needs licence plate recognition in your INSTAR Cloud tariff.</td></tr>';
     print '</table><button type="submit" class="i2l-btn" data-role="none">Save cloud settings</button></form>';
 
     print '<h3>Checklist</h3><ol class="i2l-hint">'
@@ -744,12 +753,38 @@ sub page_cloud {
         print '</table><button type="submit" class="i2l-btn" data-role="none">Save assignment</button></form>';
     }
 
+    my @plates = @{ $g->{cloud_plates} || [] };
+    if (@plates) {
+        print '<h3>Licence plates</h3>';
+        if (defined $cs->{plate_filter} && !$cs->{plate_filter}) {
+            print '<div class="i2l-msg err">The INSTAR Cloud ignores the licence plate filter on this account, so plate inputs are not sent. Check that licence plate recognition is active.</div>';
+        }
+        print '<table class="i2l-tab"><tr><th>Plate</th><th>Loxone input</th><th>Last recognised</th><th>Camera</th><th>Sent</th><th>State</th></tr>';
+        for my $w (@plates) {
+            my $ps = $cs->{plates}{ $w->{plate} } || {};
+            print '<tr><td><b>' . H($w->{plate}) . '</b></td><td><code>' . $pre . '.plate.' . H($w->{name}) . '</code></td><td>' . H($ps->{last_alarm} || '-') . '</td><td>'
+                . H($ps->{last_cam} || '-') . '</td><td>' . ($ps->{count} // 0) . 'x</td><td>'
+                . (length($ps->{error} // '') ? '<span class="b red">error</span> ' . H($ps->{error}) : ($ps->{init} ? '<span class="b green">watching</span>' : '<span class="b grey">waiting</span>')) . '</td></tr>';
+        }
+        print '</table>';
+    }
+    my @fields = @{ $cs->{fields} || [] };
+    my %tf = map { ($_ => 1) } map { keys %$_ } @{ $test->{list} || [] };
+    @fields = sort keys %tf unless @fields;
+    if (@fields) {
+        my @pf = grep { /licen[cs]e|plate|lpr|owner/i } @fields;
+        print '<p class="i2l-hint">Fields returned by the cloud: <code>' . H(join(', ', @fields)) . '</code>. '
+            . (@pf ? 'The cloud returns plate fields (<code>' . H(join(', ', @pf)) . '</code>) - recognised plates are shown in the results below.'
+                   : 'No plate field is returned, so only the watched plates above can be detected (not "any plate").') . '</p>';
+    }
+
     my @ev = reverse @{ $cs->{events} || [] };
     if (@ev) {
         print '<h3>Recent cloud results</h3><table class="i2l-tab"><tr><th>Received</th><th>Alarm time (cloud)</th><th>Camera</th><th>Result</th><th>Sent to Loxone</th></tr>';
         for my $e (@ev[0 .. ($#ev < 29 ? $#ev : 29)]) {
             print '<tr><td>' . Instar2Lox::fmt_time($e->{t}) . '</td><td>' . H($e->{start}) . '</td><td>' . H($e->{name}) . '</td><td>'
-                . ($e->{false} ? '<span class="b grey">false alarm</span>' : H(Instar2Lox::cloud_object_text($e->{object}))) . '</td><td>'
+                . ($e->{false} ? '<span class="b grey">false alarm</span>' : H(Instar2Lox::cloud_object_text($e->{object})))
+                . (length($e->{plate} // '') ? ' <code>' . H($e->{plate}) . '</code>' : '') . '</td><td>'
                 . (length $e->{sent} ? '<span class="b green">' . H(join(', ', map { "$e->{target}.$_" } split /,/, $e->{sent})) . '</span>' : '-') . '</td></tr>';
         }
         print '</table>';
@@ -817,6 +852,9 @@ sub page_loxone {
         if ($c->{global}{cloud_enable}) {
             print "<tr><td><code>$pre.$i.$_=\\v</code></td><td>$n: pulse 1 = INSTAR Cloud detected a $_ (verified, arrives after the video upload)</td></tr>" for Instar2Lox::cloud_wanted($c);
         }
+    }
+    if ($c->{global}{cloud_enable}) {
+        print "<tr><td><code>$pre.plate.$_->{name}=\\v</code></td><td>pulse 1 = INSTAR Cloud recognised licence plate $_->{plate}</td></tr>" for @{ $c->{global}{cloud_plates} || [] };
     }
     print '</table>';
     print '<h3>Kitchen tablet pop-up</h3><p>Connect <code>' . $pre . '.&lt;camera&gt;.alarm</code> through a comparator (&gt; 0) to the bell input of that camera\'s Intercom block. Night-only behaviour can stay in the camera alarm schedule or move into Loxone logic.</p>';

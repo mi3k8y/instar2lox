@@ -47,6 +47,7 @@ my %DEFAULT_GLOBAL = (
     cloud_poll_sec     => 15,
     cloud_objects      => 'person',
     cloud_map          => {},
+    cloud_plates       => [],
 );
 
 # --------------------------------------------------------------------------
@@ -837,28 +838,79 @@ sub cloud_token {
     return (1, $cs->{token});
 }
 
-# Newest alarms (any order handled). Returns (ok, [alarms], error).
-sub cloud_alarms {
-    my ($c, $cs, $size) = @_;
-    $size ||= 50;
+# One page of the alarm list with an authenticated token (re-login once on error).
+sub _cloud_list {
+    my ($c, $cs, $params) = @_;
     my ($ok, $tok) = cloud_token($c, $cs);
     return (0, undef, $tok) unless $ok;
-    my ($ok2, $d, $e) = cloud_http('alarm/list', { token => $tok, page_no => 1, page_size => $size });
+    my ($ok2, $d, $e) = cloud_http('alarm/list', { %$params, token => $tok });
     unless ($ok2) {    # token may have been revoked - log in again once
         ($ok, $tok) = cloud_token($c, $cs, 1);
         return (0, undef, $tok) unless $ok;
-        ($ok2, $d, $e) = cloud_http('alarm/list', { token => $tok, page_no => 1, page_size => $size });
+        ($ok2, $d, $e) = cloud_http('alarm/list', { %$params, token => $tok });
     }
-    return (0, undef, "Cloud alarm list: $e") unless $ok2;
+    return (0, undef, $e) unless $ok2;
+    return (1, $d, '');
+}
+
+# Newest alarms (any order handled). Returns (ok, [alarms], error, totalCount).
+sub cloud_alarms {
+    my ($c, $cs, $size, $extra) = @_;
+    $size ||= 50;
+    my %p = (page_no => 1, page_size => $size, %{ $extra || {} });
+    my ($ok, $d, $e) = _cloud_list($c, $cs, \%p);
+    return (0, undef, "Cloud alarm list: $e") unless $ok;
     my $list = $d->{alarmList} || [];
     # If the API returns the oldest alarms first, the newest are on the last page.
     my $pages = $d->{totalPages} || 1;
     if ($pages > 1 && @$list > 1 && ($list->[0]{alarm_id} // 0) < ($list->[-1]{alarm_id} // 0)) {
-        my ($ok3, $d3) = cloud_http('alarm/list', { token => $tok, page_no => $pages, page_size => $size });
-        my ($ok4, $d4) = cloud_http('alarm/list', { token => $tok, page_no => $pages - 1, page_size => $size });
-        $list = [ @{ $ok4 ? $d4->{alarmList} || [] : [] }, @{ $ok3 ? $d3->{alarmList} || [] : [] } ];
+        my (undef, $d3) = _cloud_list($c, $cs, { %p, page_no => $pages });
+        my (undef, $d4) = _cloud_list($c, $cs, { %p, page_no => $pages - 1 });
+        $list = [ @{ ($d4 && $d4->{alarmList}) || [] }, @{ ($d3 && $d3->{alarmList}) || [] } ];
     }
-    return (1, $list, '');
+    return (1, $list, '', $d->{totalCount} // scalar(@$list));
+}
+
+# Licence plates: normalised as the cloud prints them (upper case, no spaces / dashes).
+sub plate_norm {
+    my ($p) = @_;
+    $p = uc($p // '');
+    $p =~ s/[^A-Z0-9]//g;
+    return $p;
+}
+
+# Text "1AB2345 = tesla" (one per line) <-> [{plate, name}]
+sub plates_parse {
+    my ($text) = @_;
+    my (@out, %seen);
+    for my $line (split /\r?\n/, $text // '') {
+        next unless $line =~ /\S/;
+        my ($p, $n) = split /=/, $line, 2;
+        $p = plate_norm($p);
+        next unless length $p && !$seen{$p}++;
+        $n = lc($n // $p);
+        $n =~ s/[^a-z0-9_]+/_/g; $n =~ s/^_+|_+$//g;
+        $n = lc $p unless length $n;
+        push @out, { plate => $p, name => $n };
+    }
+    return \@out;
+}
+
+sub plates_text {
+    my ($c) = @_;
+    return join("\n", map { "$_->{plate} = $_->{name}" } @{ $c->{global}{cloud_plates} || [] });
+}
+
+# Fields of a cloud alarm that look like a recognised plate / owner.
+sub alarm_plate_fields {
+    my ($al) = @_;
+    my %f;
+    for my $k (keys %$al) {
+        next unless $k =~ /licen[cs]e|plate|lpr|owner/i;
+        next if ref $al->{$k} || !defined $al->{$k} || $al->{$k} eq '';
+        $f{$k} = $al->{$k};
+    }
+    return \%f;
 }
 
 sub cloud_object_keys {

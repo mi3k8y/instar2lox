@@ -29,6 +29,9 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
   and sends `instar2lox.<id>.person` (and/or `.vehicle`, `.animal`) only for verified objects; cloud
   false alarms (wind, rain, light) are never forwarded. Polls the cloud API, so no port forwarding is
   needed. Arrives after upload and analysis (typically 20-60 s). Requires an INSTAR Cloud account.
+  **Licence plates:** a list of watched plates (`1AB2345 = tesla`) gives one Loxone input per car,
+  `instar2lox.plate.tesla`, pulsed when the cloud recognises that plate (needs plate recognition in the
+  INSTAR Cloud tariff). If the cloud ignores the plate filter, nothing is sent.
 - **Loxone** - generated Virtual UDP Input template. UDP is sent only on change; 0 always means OK.
 
 ## UDP commands (Virtual UDP Input, default port 7088)
@@ -39,6 +42,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 | `instar2lox.<id>.outdated` | 1 = firmware outdated |
 | `instar2lox.<id>.alarm` | alarm pulse, value = trigger (1-4 zone, 5 PIR, 6 sound, 7-10 zone + PIR) |
 | `instar2lox.<id>.person` | pulse 1 = INSTAR Cloud detected a person (also `.vehicle`, `.animal` if enabled) |
+| `instar2lox.plate.<name>` | pulse 1 = INSTAR Cloud recognised a watched licence plate |
 | `instar2lox.offline_count` | number of offline cameras |
 | `instar2lox.outdated_count` | number of cameras with outdated firmware |
 
@@ -66,7 +70,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 
 ## Changelog
 
-- **1.0.2** - New tab "Cloud AI": person / vehicle / animal detection from the INSTAR Cloud forwarded to Loxone, cloud false alarms filtered out.
+- **1.0.2** - New tab "Cloud AI": person / vehicle / animal detection and watched licence plates from the INSTAR Cloud forwarded to Loxone, cloud false alarms filtered out.
   New bulk setting "Link PIR with areas" (alarm only when PIR and a motion area trigger together).
   Sensitivity can now also be set to 1 % and 5 %.
 - **1.0.1** - Alarms arriving right after a LoxBerry/broker restart are no longer reported as "unknown camera ID"; stale entries are hidden and the list can be cleared.

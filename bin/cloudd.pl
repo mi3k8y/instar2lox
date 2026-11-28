@@ -52,7 +52,7 @@ sub save_cs {
 sub poll {
     my $cs  = Instar2Lox::load_json($Instar2Lox::CLOUD_FILE, {});
     my $now = time();
-    my ($ok, $list, $e) = Instar2Lox::cloud_alarms($c, $cs, 50);
+    my ($ok, $list, $e, $total) = Instar2Lox::cloud_alarms($c, $cs, 50);
     $cs->{last_poll} = $now;
     unless ($ok) {
         LOGERR($e) if $e ne $last_err;
@@ -102,23 +102,83 @@ sub poll {
             $cc->{last_sent} = $now;
         }
         $cc->{count_false}++ if $false;
+        my $pf = Instar2Lox::alarm_plate_fields($al);
         push @$ev, { t => $now, start => $al->{start} // '', cam_id => $cid, name => $cc->{name}, target => $tgt,
-                     object => $obj, false => $false, sent => join(',', @hit) };
+                     object => $obj, false => $false, sent => join(',', @hit),
+                     (%$pf ? (plate => join(' ', map { $pf->{$_} } sort keys %$pf)) : ()) };
     }
+    # Field names the cloud really returns (shown in the UI, plate fields are not documented).
+    if (@$list) { my %k = map { ($_ => 1) } map { keys %$_ } @$list; $cs->{fields} = [ sort keys %k ]; }
+
+    push @udp, poll_plates($cs, $now, $baseline, $total);
+
     splice(@$ev, 0, @$ev - 60) if @$ev > 60;
     for my $k (keys %$done) { delete $done->{$k} if $now - $done->{$k} > 3 * 86400; }
     for my $k (keys %$seen) { delete $seen->{$k} if $now - $seen->{$k} > 86400; }
     save_cs($cs);
 
     if (@udp) {
-        LOGINF('Cloud object detected: ' . join(', ', map { $_->[0] } @udp));
+        LOGINF('Cloud detection: ' . join(', ', map { $_->[0] } @udp));
         Instar2Lox::udp_send($c, \@udp) or LOGERR('UDP send failed');
     }
     LOGINF('Baseline taken: ' . scalar(@$list) . ' existing cloud alarm(s) ignored') if $baseline;
     return 1;
 }
 
-LOGOK('Cloud poller starting, every ' . ($c->{global}{cloud_poll_sec} || 15) . ' s, forwarding: ' . join(', ', Instar2Lox::cloud_wanted($c)));
+# Watched licence plates: the alarm list is queried with license=<plate>.
+# Safety: once per start a plate that cannot exist is queried. If the cloud
+# returns alarms for it, the filter is ignored and nothing is sent (otherwise
+# every alarm would count as the watched car).
+my $filter_ok;
+sub poll_plates {
+    my ($cs, $now, $baseline, $total) = @_;
+    my @udp;
+    return () unless @{ $c->{global}{cloud_plates} || [] };
+    unless (defined $filter_ok) {
+        my ($ok, undef, $e, $cnt) = Instar2Lox::cloud_alarms($c, $cs, 1, { license => 'ZZ00ZZ00' });
+        return () unless $ok;
+        $filter_ok = ($cnt // 0) == 0 ? 1 : 0;
+        LOGWARN('The INSTAR Cloud ignores the licence plate filter - plate inputs are disabled') unless $filter_ok;
+    }
+    $cs->{plate_filter} = $filter_ok;
+    my $pd = $cs->{plates} ||= {};
+    my %active = map { ($_->{plate} => 1) } @{ $c->{global}{cloud_plates} || [] };
+    delete $pd->{$_} for grep { !$active{$_} } keys %$pd;
+    for my $w (@{ $c->{global}{cloud_plates} || [] }) {
+        my $p  = $w->{plate};
+        my $ps = $pd->{$p} ||= {};
+        unless ($filter_ok) { $ps->{error} = 'the cloud ignores the plate filter - nothing sent'; next; }
+        my ($ok, $list, $e) = Instar2Lox::cloud_alarms($c, $cs, 10, { license => $p });
+        unless ($ok) { $ps->{error} = $e; next; }
+        $ps->{error} = '';
+        my $first = !$ps->{init} || $baseline;
+        $ps->{init} = 1;
+        my $done = $ps->{done} ||= {};
+        for my $al (sort { ($a->{alarm_id} // 0) <=> ($b->{alarm_id} // 0) } @$list) {
+            my $aid = $al->{alarm_id} or next;
+            next if $done->{$aid};
+            $done->{$aid} = $now;
+            $ps->{last_alarm} = $al->{start} // '';
+            $ps->{last_cam}   = $al->{name} // '';
+            next if $first;
+            # If the answer carries the plate, it must be ours.
+            my $pf = Instar2Lox::alarm_plate_fields($al);
+            my @pv = grep { /[A-Za-z0-9]{4,}/ } values %$pf;
+            next if @pv && !grep { Instar2Lox::plate_norm($_) eq $p } @pv;
+            my $key = "plate.$w->{name}";
+            push @udp, [$key, 1];
+            $pending{$key} = $now + ($c->{global}{alarm_pulse_sec} || 2);
+            $ps->{count}++;
+            $ps->{last_sent} = $now;
+            push @{ $cs->{events} }, { t => $now, start => $al->{start} // '', cam_id => $al->{cam_id} // 0, name => $al->{name} // '',
+                                       target => 'plate', object => $al->{object} // -2, false => 0, sent => $w->{name}, plate => $p };
+        }
+        for my $k (keys %$done) { delete $done->{$k} if $now - $done->{$k} > 7 * 86400; }
+    }
+    return @udp;
+}
+
+LOGOK('Cloud poller starting, every ' . ($c->{global}{cloud_poll_sec} || 15) . ' s, forwarding: ' . join(', ', Instar2Lox::cloud_wanted($c)) . ', plates: ' . (join(', ', map { $_->{plate} } @{ $c->{global}{cloud_plates} || [] }) || 'none'));
 
 while ($running) {
     my $t = time();
