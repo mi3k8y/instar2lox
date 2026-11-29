@@ -44,7 +44,8 @@ my %DEFAULT_GLOBAL = (
     cloud_enable       => 0,
     cloud_user         => '',
     cloud_pass         => '',
-    cloud_poll_sec     => 15,
+    cloud_poll_sec     => 60,
+    cloud_fast_sec     => 3,
     cloud_objects      => 'person',
     cloud_map          => {},
     cloud_plates       => [],
@@ -863,8 +864,11 @@ sub stop_cloudd     { my $p = cloudd_pid() or return 1; kill('TERM', $p); return
 
 our @CLOUD_OBJECTS = (['person', 1, 'Person'], ['vehicle', 2, 'Vehicle'], ['animal', 4, 'Animal']);
 
+our $CLOUD_CALLS = 0;
+
 sub cloud_http {
     my ($path, $params) = @_;
+    $CLOUD_CALLS++;
     require LWP::UserAgent;
     my $url = "$CLOUD_API/$path?" . join('&', map { "$_=" . urlenc($params->{$_}) } sort keys %$params);
     my $ua = LWP::UserAgent->new(timeout => 15);

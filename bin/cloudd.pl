@@ -6,6 +6,14 @@
 # to the Miniserver and resets it to 0 after alarm_pulse_sec.
 # False alarms marked by the cloud are never forwarded.
 #
+# Adaptive polling (to keep the number of API calls low):
+#  - idle: every cloud_poll_sec (default 60 s)
+#  - fast: every cloud_fast_sec (default 3 s) for 4 min after an MQTT alarm of a
+#    camera assigned to a cloud camera, and while a cloud alarm is still being
+#    analysed - the cloud result then reaches Loxone within seconds.
+#  - licence plates are only queried while a new vehicle alarm (or one still
+#    being analysed) is in the cloud list, not on every poll.
+#
 # Started and watched by worker.pl; can also be run in the foreground for debugging.
 
 use strict;
@@ -13,6 +21,7 @@ use warnings;
 use JSON;
 use LoxBerry::System;
 use LoxBerry::Log;
+use POSIX ();
 
 require "$lbpbindir/Instar2Lox.pm";
 
@@ -36,6 +45,12 @@ $SIG{__DIE__} = sub {
 };
 
 my $WAIT_ANALYSIS = 180;    # seconds to wait for the cloud's object detection
+my $FAST_WINDOW   = 240;    # fast polling after an MQTT alarm of a cloud camera
+my $plate_hot     = 0;      # query plates until this time
+my $pending_cnt   = 0;      # cloud alarms still waiting for analysis
+my %fast_cams;              # plugin camera ids assigned to a cloud camera
+my $alarm_mtime   = 0;
+my $last_mqtt     = 0;      # last MQTT alarm of a cloud camera
 
 my $c = Instar2Lox::load_cfg();
 my $cfg_mtime = (stat($Instar2Lox::CFG_FILE))[9] // 0;
@@ -58,6 +73,10 @@ sub poll {
         LOGERR($e) if $e ne $last_err;
         $last_err = $e;
         $cs->{error} = $e;
+        my $day = POSIX::strftime('%Y-%m-%d', localtime $now);
+        $cs->{calls} = { day => $day, n => 0 } if ($cs->{calls}{day} // '') ne $day;
+        $cs->{calls}{n} += $Instar2Lox::CLOUD_CALLS;
+        $Instar2Lox::CLOUD_CALLS = 0;
         save_cs($cs);
         return 0;
     }
@@ -87,6 +106,8 @@ sub poll {
         $seen->{$aid} //= $now;
         my $obj   = $al->{object} // -2;
         my $false = $al->{is_falsealarm} ? 1 : 0;
+        # Plates are looked up only around new vehicle alarms (or ones not analysed yet).
+        $plate_hot = $now + 60 if !$false && ($obj < 1 || ($obj & 2));
         # Wait for the cloud analysis unless it already decided.
         # (no waiting when object detection is off for this camera in the cloud)
         next if !$false && $obj < 1 && ($al->{object_detection} // 1) && $now - $seen->{$aid} < $WAIT_ANALYSIS;
@@ -112,11 +133,22 @@ sub poll {
     # Field names the cloud really returns (shown in the UI, plate fields are not documented).
     if (@$list) { my %k = map { ($_ => 1) } map { keys %$_ } @$list; $cs->{fields} = [ sort keys %k ]; }
 
-    push @udp, poll_plates($cs, $now, $baseline, $total);
+    # New watched plates are initialised right away (their existing alarms are not sent).
+    my $uninit = grep { !($cs->{plates}{ $_->{plate} }{init}) } @{ $c->{global}{cloud_plates} || [] };
+    push @udp, poll_plates($cs, $now, $baseline, $total) if $plate_hot > $now || $baseline || $uninit;
+    # API call statistics (per day)
+    my $day = POSIX::strftime('%Y-%m-%d', localtime $now);
+    $cs->{calls} = { day => $day, n => 0 } if ($cs->{calls}{day} // '') ne $day;
+    $cs->{calls}{n} += $Instar2Lox::CLOUD_CALLS;
+    $Instar2Lox::CLOUD_CALLS = 0;
+    $cs->{mode} = fast_mode($now) ? 'fast' : 'idle';
 
     splice(@$ev, 0, @$ev - 60) if @$ev > 60;
     for my $k (keys %$done) { delete $done->{$k} if $now - $done->{$k} > 3 * 86400; }
     for my $k (keys %$seen) { delete $seen->{$k} if $now - $seen->{$k} > 86400; }
+    $pending_cnt = grep { $now - $seen->{$_} < $WAIT_ANALYSIS } keys %$seen;
+    %fast_cams = map { ($_ => 1) } grep { length && !/^cloud\d+$/ }
+                 map { Instar2Lox::cloud_target($c, $_, $cs->{cams}{$_}{name}) } keys %{ $cs->{cams} || {} };
     save_cs($cs);
 
     if (@udp) {
@@ -180,7 +212,26 @@ sub poll_plates {
     return @udp;
 }
 
-LOGOK('Cloud poller starting, every ' . ($c->{global}{cloud_poll_sec} || 15) . ' s, forwarding: ' . join(', ', Instar2Lox::cloud_wanted($c)) . ', plates: ' . (join(', ', map { $_->{plate} } @{ $c->{global}{cloud_plates} || [] }) || 'none'));
+sub fast_mode {
+    my ($now) = @_;
+    return 1 if $pending_cnt > 0 || $plate_hot > $now;
+    return 1 if $last_mqtt && $now - $last_mqtt < $FAST_WINDOW;
+    return 0;
+}
+
+# Newest MQTT alarm of a camera that uploads to the cloud (cheap: file is re-read only when changed).
+sub check_mqtt {
+    my $m = (stat($Instar2Lox::ALARM_FILE))[9] // 0;
+    return if $m == $alarm_mtime;
+    $alarm_mtime = $m;
+    my $as = Instar2Lox::load_json($Instar2Lox::ALARM_FILE, {});
+    for my $id (keys %fast_cams) {
+        my $t = $as->{cams}{$id}{last} // 0;
+        $last_mqtt = $t if $t > $last_mqtt;
+    }
+}
+
+LOGOK('Cloud poller starting, idle every ' . ($c->{global}{cloud_poll_sec} || 60) . ' s, fast every ' . ($c->{global}{cloud_fast_sec} || 3) . ' s, forwarding: ' . join(', ', Instar2Lox::cloud_wanted($c)) . ', plates: ' . (join(', ', map { $_->{plate} } @{ $c->{global}{cloud_plates} || [] }) || 'none'));
 
 while ($running) {
     my $t = time();
@@ -196,10 +247,14 @@ while ($running) {
         $next_poll = 0;
         last unless $c->{global}{cloud_enable};
     }
+    my $was = $last_mqtt;
+    check_mqtt();
+    # A new MQTT alarm of a cloud camera: poll soon (the video upload takes a while anyway).
+    $next_poll = $t + ($c->{global}{cloud_fast_sec} || 3) if $last_mqtt > $was && $next_poll > $t + ($c->{global}{cloud_fast_sec} || 3);
     if ($t >= $next_poll) {
         my $ok = eval { poll() };
         LOGERR("Poll error: $@") unless defined $ok;
-        my $iv = $c->{global}{cloud_poll_sec} || 15;
+        my $iv = fast_mode(time()) ? ($c->{global}{cloud_fast_sec} || 3) : ($c->{global}{cloud_poll_sec} || 60);
         $next_poll = time() + ($ok ? $iv : ($iv < 60 ? 60 : $iv));
     }
     sleep 1;

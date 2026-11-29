@@ -31,6 +31,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
   and sends `instar2lox.<id>.person` (and/or `.vehicle`, `.animal`) only for verified objects; cloud
   false alarms (wind, rain, light) are never forwarded. Polls the cloud API, so no port forwarding is
   needed. Arrives after upload and analysis (typically 20-60 s). Requires an INSTAR Cloud account.
+  Polling is adaptive (60 s idle, 3 s after an alarm of an assigned camera) to keep API calls low.
   **Licence plates:** a list of watched plates (`1AB2345 = tesla`) gives one Loxone input per car,
   `instar2lox.plate.tesla`, pulsed when the cloud recognises that plate (needs plate recognition in the
   INSTAR Cloud tariff). If the cloud ignores the plate filter, nothing is sent.
@@ -87,6 +88,9 @@ Cameras -> Edit -> **Alarms to Loxone**.
 
 ## Changelog
 
+- **1.0.3** - Cloud AI polls adaptively: every 60 s when idle, every 3 s for 4 minutes after an MQTT alarm of an
+  assigned camera and while the cloud is analysing; licence plates are only queried around vehicle alarms.
+  Far fewer API calls, result in Loxone a few seconds after the cloud has it. API calls per day shown on the tab.
 - **1.0.2** - New tab "Cloud AI": person / vehicle / animal detection and watched licence plates from the INSTAR Cloud forwarded to Loxone, cloud false alarms filtered out.
   New bulk setting "Link PIR with areas" (alarm only when PIR and a motion area trigger together).
   Sensitivity can now also be set to 1 % and 5 %. Per camera: choose which alarm areas are sent to Loxone.

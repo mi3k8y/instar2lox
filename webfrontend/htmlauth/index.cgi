@@ -314,8 +314,10 @@ elsif ($action eq 'save_cloud') {
     $g->{cloud_user}     = $u;
     $g->{cloud_pass}     = P('cloud_pass') if P('cloud_pass') ne '';
     $g->{cloud_pass}     = '' if P('cloud_clear') eq '1';
-    $g->{cloud_poll_sec} = int(P('cloud_poll_sec') || 15);
-    $g->{cloud_poll_sec} = 10 if $g->{cloud_poll_sec} < 10;
+    $g->{cloud_poll_sec} = int(P('cloud_poll_sec') || 60);
+    $g->{cloud_poll_sec} = 15 if $g->{cloud_poll_sec} < 15;
+    $g->{cloud_fast_sec} = int(P('cloud_fast_sec') || 3);
+    $g->{cloud_fast_sec} = 2 if $g->{cloud_fast_sec} < 2;
     $g->{cloud_plates}   = Instar2Lox::plates_parse(P('cloud_plates'));
     $g->{cloud_objects}  = join(',', grep { P("obj_$_") eq '1' } map { $_->[0] } @Instar2Lox::CLOUD_OBJECTS);
     Instar2Lox::save_cfg($c);
@@ -740,6 +742,7 @@ sub page_cloud {
     print '<table class="i2l-form">';
     print '<tr><td>Status</td><td>' . ($pid ? qq{<span class="b green">running</span> (PID $pid)} : ($g->{cloud_enable} ? '<span class="b red">not running</span>' : '<span class="b grey">disabled</span>'))
         . ' ' . btn('cloudd_restart', 'Restart') . ' ' . btn('cloud_test', 'Test connection') . '</td></tr>';
+    print '<tr><td>API calls today</td><td>' . ($cs->{calls}{n} // 0) . ' &middot; mode ' . H($cs->{mode} // '-') . '</td></tr>' if $cs->{calls};
     print '<tr><td>Last poll</td><td>' . Instar2Lox::fmt_time($cs->{last_poll}) . (length($cs->{error} // '') ? ' <span class="b red">error</span> ' . H($cs->{error}) : ($cs->{last_poll} ? ' <span class="b green">OK</span>' : '')) . '</td></tr>';
     print '</table>';
 
@@ -749,7 +752,9 @@ sub page_cloud {
     print '<tr><td>INSTAR Cloud e-mail</td><td><input name="cloud_user" value="' . H($g->{cloud_user}) . '" data-role="none" size="30" autocomplete="off"></td><td>login of your INSTAR Cloud account</td></tr>';
     print '<tr><td>INSTAR Cloud password</td><td><input type="password" name="cloud_pass" value="" data-role="none" autocomplete="new-password"></td><td>'
         . (length $g->{cloud_pass} ? 'stored - leave empty to keep, ' . sel('cloud_clear', '0', 0 => 'keep', 1 => 'remove') : '<b>not set</b>') . '</td></tr>';
-    print '<tr><td>Poll every</td><td>' . sel('cloud_poll_sec', $g->{cloud_poll_sec}, map { ($_ => "$_ s") } 10, 15, 30, 60) . '</td><td></td></tr>';
+    print '<tr><td>Poll when idle</td><td>' . sel('cloud_poll_sec', $g->{cloud_poll_sec}, map { ($_ => "$_ s") } 15, 30, 60, 120, 300) . '</td><td>no alarm of an assigned camera</td></tr>';
+    print '<tr><td>Poll after an alarm</td><td>' . sel('cloud_fast_sec', $g->{cloud_fast_sec} || 3, map { ($_ => "$_ s") } 2, 3, 5, 10) . '</td><td>for 4 min after an MQTT alarm of a camera assigned below, and while the cloud is analysing - '
+        . 'the result reaches Loxone a few seconds after the cloud has it. Licence plates are only queried around vehicle alarms.</td></tr>';
     print '<tr><td>Send to Loxone</td><td>' . join(' ', map { '<label><input type="checkbox" name="obj_' . $_->[0] . '" value="1" data-role="none"' . ($want{ $_->[0] } ? ' checked' : '') . '> ' . $_->[2] . '</label>' } @Instar2Lox::CLOUD_OBJECTS)
         . '</td><td>cloud false alarms are never sent</td></tr>';
     print '<tr><td>Watched licence plates</td><td><textarea name="cloud_plates" rows="4" cols="32" data-role="none" placeholder="1AB2345 = tesla">' . H(Instar2Lox::plates_text($c)) . '</textarea></td>'
@@ -760,7 +765,7 @@ sub page_cloud {
     print '<h3>Checklist</h3><ol class="i2l-hint">'
         . '<li>Each camera is added in the INSTAR Cloud, with False-Alarm-Detection "Enabled incl. Rain-Detection" for outdoor cameras and object detection active.</li>'
         . '<li><a href="index.cgi?page=bulk">Bulk settings</a> &rarr; Notifications &rarr; <b>Alarm video to INSTAR Cloud</b> = on.</li>'
-        . '<li>Check below that every cloud camera is assigned to the right plugin camera, then download the new VIU template on the <a href="index.cgi?page=loxone">Loxone</a> tab.</li></ol>';
+        . '<li>Check below that every cloud camera is assigned to the right plugin camera (needed for fast polling after its MQTT alarm), then download the new VIU template on the <a href="index.cgi?page=loxone">Loxone</a> tab.</li></ol>';
 
     my %cams = %{ $cs->{cams} || {} };
     my $test = Instar2Lox::load_json("$lbpdatadir/cloud_test.json", {});
