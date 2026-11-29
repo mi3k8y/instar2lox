@@ -50,7 +50,18 @@ case "${1:-}" in
         (
             curl -fsSL https://tailscale.com/install.sh | sh >> "$LOG" 2>&1
             rc=$?
-            if [ $rc -eq 0 ] && [ -x "$TS" ]; then
+            # The official script stops when "apt-get update" fails because of an
+            # unrelated broken repository (e.g. an expired nodesource/yarn source).
+            # The Tailscale repository is set up by then, so update only that
+            # source and install the package.
+            if [ ! -x "$TS" ] && [ -f /etc/apt/sources.list.d/tailscale.list ]; then
+                logline "Retrying with the Tailscale repository only (other apt sources are broken)"
+                apt-get update -o Dir::Etc::sourcelist="sources.list.d/tailscale.list" \
+                    -o Dir::Etc::sourceparts="-" -o APT::Get::List-Cleanup="0" >> "$LOG" 2>&1
+                DEBIAN_FRONTEND=noninteractive apt-get install -y tailscale >> "$LOG" 2>&1
+                rc=$?
+            fi
+            if [ -x "$TS" ]; then
                 enable_forwarding
                 systemctl enable --now tailscaled >> "$LOG" 2>&1
                 logline "Tailscale installed: $($TS version 2>/dev/null | head -1)"
