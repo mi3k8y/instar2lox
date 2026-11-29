@@ -46,6 +46,9 @@ my %DEFAULT_GLOBAL = (
     cloud_pass         => '',
     cloud_poll_sec     => 60,
     cloud_fast_sec     => 3,
+    remote_routes      => '',
+    stream_user        => '',
+    stream_pass        => '',
     cloud_objects      => 'person',
     cloud_map          => {},
     cloud_plates       => [],
@@ -853,6 +856,63 @@ sub alarmd_log_tail { return log_tail('alarmd', $_[0]); }
 sub cloudd_pid      { return _pid_of($CLOUD_PID); }
 sub start_cloudd    { return _start_daemon('cloudd', \&cloudd_pid); }
 sub stop_cloudd     { my $p = cloudd_pid() or return 1; kill('TERM', $p); return 1; }
+
+# --------------------------------------------------------------------------
+# Remote access via Tailscale (LoxBerry as subnet router)
+# The root helper /usr/local/sbin/instar2lox-tailscale is installed by postroot.sh
+# and allowed for user loxberry in sudoers/sudoers.
+# --------------------------------------------------------------------------
+
+our $TS_HELPER = '/usr/local/sbin/instar2lox-tailscale';
+
+sub ts_helper {
+    my (@args) = @_;
+    return (0, 'Tailscale helper not installed - reinstall the plugin') unless -x $TS_HELPER;
+    my $pid = open(my $fh, '-|');
+    return (0, "fork failed: $!") unless defined $pid;
+    if (!$pid) {
+        open(STDERR, '>&', \*STDOUT);
+        exec('/usr/bin/sudo', '-n', $TS_HELPER, @args) or POSIX::_exit(127);
+    }
+    local $/;
+    my $out = <$fh> // '';
+    close $fh;
+    my $rc = $? >> 8;
+    return (0, $out =~ /password is required|not allowed/ ? 'sudo is not allowed for the helper - reinstall the plugin' : $out) if $rc;
+    return (1, $out);
+}
+
+# { helper, installed, version, installing, forwarding, st => status json, err }
+sub ts_info {
+    my %i = (helper => (-x $TS_HELPER ? 1 : 0));
+    my ($ok, $out) = ts_helper('info');
+    unless ($ok) { $i{err} = $out; return \%i; }
+    for (split /\n/, $out) { $i{$1} = $2 if /^(\w+)=(.*)$/; }
+    if ($i{installed}) {
+        my ($ok2, $js) = ts_helper('status');
+        $i{st} = eval { decode_json($js) } || {} if $ok2;
+    }
+    return \%i;
+}
+
+sub default_routes {
+    my $ip = LoxBerry::System::get_localip() // '';
+    return $ip =~ /^(\d+\.\d+\.\d+)\.\d+$/ ? "$1.0/24" : '';
+}
+
+# Stream URLs for the Loxone (custom) Intercom. Uses the stream login if set.
+sub cam_stream_urls {
+    my ($c, $cam) = @_;
+    my ($u, $p) = cam_creds($c, $cam);
+    if (length($c->{global}{stream_user} // '')) { ($u, $p) = ($c->{global}{stream_user}, $c->{global}{stream_pass} // ''); }
+    my $b = cam_base($cam);
+    return {
+        snap  => "$b/tmpfs/snap.jpg?usr=" . urlenc($u) . '&pwd=' . urlenc($p),
+        mjpeg => "$b/mjpegstream.cgi?-chn=11&-usr=" . urlenc($u) . '&-pwd=' . urlenc($p),
+        user  => $u,
+        pass  => $p,
+    };
+}
 
 # --------------------------------------------------------------------------
 # INSTAR Cloud API (object detection of uploaded alarm videos)

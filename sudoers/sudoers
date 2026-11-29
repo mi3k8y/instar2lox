@@ -1,0 +1,3 @@
+# instar2lox: lets the web UI run the fixed Tailscale helper actions as root.
+# The helper is installed root-owned by postroot.sh and validates all arguments.
+loxberry ALL = NOPASSWD: /usr/local/sbin/instar2lox-tailscale

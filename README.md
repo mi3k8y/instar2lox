@@ -73,6 +73,24 @@ immediate tablet pop-up and `.person` / `.plate.<name>` where a verified result 
 An area used only for licence plate recordings can be excluded from `.alarm` under
 Cameras -> Edit -> **Alarms to Loxone**.
 
+## Remote access (Tailscale, optional)
+
+The Loxone app loads camera video directly from the camera; Loxone Remote Connect does not tunnel it.
+The **Remote access** tab turns LoxBerry into a Tailscale subnet router:
+
+1. **Install Tailscale** (official repository) and **Connect** - sign in via the shown login link
+   (or use an auth key).
+2. Approve the home network route (e.g. `192.168.0.0/24`) for machine `loxberry` in the Tailscale
+   admin console.
+3. Install the Tailscale app on phones/laptops with the same account (iOS: VPN On Demand).
+4. In Loxone Config use the camera's **LAN address as internal and external** stream URL - the tab
+   lists MJPEG and still image URLs per camera (optionally with a separate "guest" stream login).
+
+No port forwarding, no DDNS, works behind CGNAT. The web UI controls Tailscale through a small
+root helper (`/usr/local/sbin/instar2lox-tailscale`, installed by `postroot.sh`, allowed in
+`sudoers/sudoers`) that only accepts fixed, validated actions. Tailscale is not installed unless
+you click Install, and stays installed if the plugin is removed.
+
 ## Files
 
 - Config: `$LBPCONFIG/instar2lox/instar2lox.json` (mode 600, contains camera and INSTAR Cloud passwords)
@@ -91,6 +109,8 @@ Cameras -> Edit -> **Alarms to Loxone**.
 - **1.0.3** - Cloud AI polls adaptively: every 60 s when idle, every 3 s for 4 minutes after an MQTT alarm of an
   assigned camera and while the cloud is analysing; licence plates are only queried around vehicle alarms.
   Far fewer API calls, result in Loxone a few seconds after the cloud has it. API calls per day shown on the tab.
+  New tab "Remote access": Tailscale subnet router on LoxBerry for remote camera streams in the Loxone app
+  without port forwarding or DDNS; MJPEG / still image URLs per camera for the Loxone Intercom.
 - **1.0.2** - New tab "Cloud AI": person / vehicle / animal detection and watched licence plates from the INSTAR Cloud forwarded to Loxone, cloud false alarms filtered out.
   New bulk setting "Link PIR with areas" (alarm only when PIR and a motion area trigger together).
   Sensitivity can now also be set to 1 % and 5 %. Per camera: choose which alarm areas are sent to Loxone.

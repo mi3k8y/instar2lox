@@ -307,6 +307,35 @@ elsif ($action eq 'test_alarm') {
     }
     $page = 'mqtt';
 }
+elsif ($action eq 'ts_install') {
+    my ($ok, $out) = Instar2Lox::ts_helper('install');
+    if ($ok) { push @ok, 'Tailscale installation started - this takes 1-3 minutes, the page refreshes by itself.'; } else { push @err, $out; }
+    LOGINF("Tailscale install: $out");
+    $page = 'remote';
+}
+elsif ($action eq 'ts_up') {
+    my $r = P('routes'); $r =~ s/\s+//g;
+    my $k = P('authkey'); $k =~ s/\s+//g;
+    $c->{global}{remote_routes} = $r;
+    Instar2Lox::save_cfg($c);
+    my ($ok, $out) = Instar2Lox::ts_helper('up', $r, (length $k ? $k : ()));
+    if ($ok) { push @ok, 'Connecting to Tailscale. If a login link appears below, open it and sign in.'; } else { push @err, "Connect failed: $out"; }
+    LOGINF("Tailscale up ($r): " . ($ok ? 'started' : $out));
+    $page = 'remote';
+}
+elsif ($action eq 'ts_down' || $action eq 'ts_logout') {
+    my ($ok, $out) = Instar2Lox::ts_helper($action eq 'ts_down' ? 'down' : 'logout');
+    if ($ok) { push @ok, $action eq 'ts_down' ? 'Tailscale disconnected.' : 'Logged out of Tailscale.'; } else { push @err, $out; }
+    $page = 'remote';
+}
+elsif ($action eq 'save_stream') {
+    $c->{global}{stream_user} = P('stream_user');
+    $c->{global}{stream_pass} = P('stream_pass') if P('stream_pass') ne '';
+    $c->{global}{stream_pass} = '' if P('stream_user') eq '';
+    Instar2Lox::save_cfg($c);
+    push @ok, 'Stream login saved.';
+    $page = 'remote';
+}
 elsif ($action eq 'save_cloud') {
     my $g = $c->{global};
     $g->{cloud_enable}   = P('cloud_enable') eq '1' ? 1 : 0;
@@ -378,9 +407,9 @@ my $st = Instar2Lox::read_state();
 LoxBerry::Web::lbheader("INSTAR2Lox V$version", '', 'help.html');
 binmode(STDOUT, ':encoding(UTF-8)');
 print css();
-my %tabs = (cams => 'Cameras', bulk => 'Bulk settings', mqtt => 'MQTT &amp; Alarms', cloud => 'Cloud AI', settings => 'Settings', loxone => 'Loxone', logs => 'Logs');
+my %tabs = (cams => 'Cameras', bulk => 'Bulk settings', mqtt => 'MQTT &amp; Alarms', cloud => 'Cloud AI', remote => 'Remote access', settings => 'Settings', loxone => 'Loxone', logs => 'Logs');
 print '<div class="i2l-nav">';
-for my $t (qw(cams bulk mqtt cloud settings loxone logs)) {
+for my $t (qw(cams bulk mqtt cloud remote settings loxone logs)) {
     my $cls = ($page eq $t || ($t eq 'cams' && $page eq 'edit')) ? ' class="active"' : '';
     print qq{<a href="index.cgi?page=$t"$cls>$tabs{$t}</a>};
 }
@@ -392,6 +421,7 @@ if    ($page eq 'edit')     { page_edit(); }
 elsif ($page eq 'bulk')     { page_bulk(); }
 elsif ($page eq 'mqtt')     { page_mqtt(); }
 elsif ($page eq 'cloud')    { page_cloud(); }
+elsif ($page eq 'remote')   { page_remote(); }
 elsif ($page eq 'settings') { page_settings(); }
 elsif ($page eq 'loxone')   { page_loxone(); }
 elsif ($page eq 'logs')     { page_logs(); }
@@ -839,6 +869,104 @@ sub page_cloud {
         }
         print '</table>';
     }
+}
+
+sub page_remote {
+    my $g  = $c->{global};
+    my $ti = Instar2Lox::ts_info();
+    my $st = $ti->{st} || {};
+    my $self = $st->{Self} || {};
+    my $bs = $st->{BackendState} // '';
+    my $routes = length($g->{remote_routes} // '') ? $g->{remote_routes} : Instar2Lox::default_routes();
+    my @approved = @{ $self->{PrimaryRoutes} || [] };
+    my %appr = map { ($_ => 1) } @approved;
+
+    print '<h2>Remote access to the cameras (Tailscale)</h2>';
+    print '<p class="i2l-hint">The Loxone app loads camera video directly from the camera, which Loxone Remote Connect does not tunnel. '
+        . 'With Tailscale, LoxBerry becomes a secure gateway into your home network: phones and laptops with the Tailscale app reach the cameras '
+        . 'at their normal LAN address from anywhere - no port forwarding, no DDNS, works behind CGNAT / mobile internet. Nothing is opened to the internet.</p>';
+
+    print '<table class="i2l-form">';
+    if (!$ti->{helper} || $ti->{err}) {
+        print '<tr><td>Status</td><td><span class="b red">helper missing</span> ' . H($ti->{err} // 'The root helper is installed with the plugin - please reinstall the plugin.') . '</td></tr></table>';
+        return;
+    }
+    if ($ti->{installing}) {
+        print '<tr><td>Status</td><td><span class="b amber">installing Tailscale ...</span></td></tr></table>';
+        print '<script>setTimeout(function(){ location.href="index.cgi?page=remote"; }, 5000);</script>';
+        print '<h3>Log</h3><pre class="i2l-log">' . H(scalar((Instar2Lox::ts_helper('log'))[1])) . '</pre>';
+        return;
+    }
+    if (!$ti->{installed}) {
+        print '<tr><td>Status</td><td><span class="b grey">Tailscale not installed</span></td></tr></table>';
+        print '<p>Installs Tailscale from the official repository (tailscale.com, about 30 MB). Nothing is connected until you click Connect.</p>';
+        print btn('ts_install', 'Install Tailscale');
+        my $log = (Instar2Lox::ts_helper('log'))[1];
+        print '<h3>Log</h3><pre class="i2l-log">' . H($log) . '</pre>' if length($log // '');
+        return;
+    }
+    my $bsb = $bs eq 'Running' ? '<span class="b green">connected</span>' : $bs eq 'NeedsLogin' ? '<span class="b amber">login needed</span>'
+            : $bs eq 'Stopped' ? '<span class="b grey">disconnected</span>' : '<span class="b grey">' . H($bs || 'starting') . '</span>';
+    print "<tr><td>Status</td><td>$bsb &middot; Tailscale " . H($ti->{version}) . '</td></tr>';
+    if ($bs eq 'NeedsLogin' && $st->{AuthURL}) {
+        print '<tr><td>Login</td><td><a href="' . H($st->{AuthURL}) . '" target="_blank" rel="noopener"><b>Open Tailscale login</b></a> - sign in with your Tailscale account (Google, Apple, Microsoft, GitHub ...), then reload this page.</td></tr>';
+        print '<script>setTimeout(function(){ location.href="index.cgi?page=remote"; }, 10000);</script>';
+    }
+    if ($bs eq 'Running') {
+        print '<tr><td>Tailscale address</td><td>' . H(join(', ', @{ $self->{TailscaleIPs} || [] })) . ' &middot; name ' . H($self->{HostName} // '') . '</td></tr>';
+        print '<tr><td>Tailnet</td><td>' . H(($st->{CurrentTailnet} || {})->{Name} // '-') . '</td></tr>';
+        my @want = split /,/, $routes;
+        my @miss = grep { !$appr{$_} } @want;
+        print '<tr><td>Home network route</td><td>' . H($routes) . ' '
+            . (@miss ? '<span class="b amber">waiting for approval</span><br><small>Open the <a href="https://login.tailscale.com/admin/machines" target="_blank" rel="noopener">Tailscale admin console</a> &rarr; machine <b>loxberry</b> &rarr; &hellip; &rarr; Edit route settings &rarr; enable ' . H(join(', ', @miss)) . '. Optionally also "Disable key expiry" for this machine.</small>'
+                     : '<span class="b green">approved</span>') . '</td></tr>';
+    }
+    print '<tr><td>IP forwarding</td><td>' . (($ti->{forwarding} // '') eq '1' ? 'on' : '<span class="b amber">off</span> (is switched on when connecting)') . '</td></tr>';
+    print '</table>';
+
+    print qq{<form method="post" action="index.cgi" data-ajax="false"><input type="hidden" name="action" value="ts_up">};
+    print '<h3>' . ($bs eq 'Running' ? 'Change connection' : 'Connect') . '</h3><table class="i2l-form">';
+    print '<tr><td>Home network</td><td><input name="routes" value="' . H($routes) . '" size="22" data-role="none"></td><td>network of the cameras, e.g. 192.168.0.0/24 (several separated by comma)</td></tr>';
+    print '<tr><td>Auth key (optional)</td><td><input name="authkey" value="" size="30" data-role="none" autocomplete="off" placeholder="tskey-auth-..."></td><td>leave empty to sign in with a login link; a key is used once and not stored</td></tr>';
+    print '</table><button type="submit" class="i2l-btn" data-role="none">' . ($bs eq 'Running' ? 'Apply' : 'Connect') . '</button></form>';
+    if ($bs eq 'Running' || $bs eq 'Stopped') {
+        print '<p>' . ($bs eq 'Running' ? btn('ts_down', 'Disconnect') . ' ' : '') . btn('ts_logout', 'Log out of Tailscale', undef, 'Log LoxBerry out of the tailnet? Remote access stops until you log in again.') . '</p>';
+    }
+
+    print '<h3>On your phone / laptop</h3><ol class="i2l-hint">'
+        . '<li>Install the <b>Tailscale</b> app and sign in with the <b>same account</b>.</li>'
+        . '<li>iPhone / iPad: Tailscale &rarr; Settings &rarr; <b>VPN On Demand</b> - connects automatically outside your home Wi-Fi. Android: <b>Always-on VPN</b>. Subnet routes are used automatically on phones; on macOS / Windows enable "Use Tailscale subnets".</li>'
+        . '<li>Test: with mobile data on and Wi-Fi off, open <code>http://' . H(($c->{cameras}[0] || {})->{ip} // '192.168.0.x') . '</code> in the browser.</li></ol>';
+
+    print '<h3>In Loxone Config (Custom Intercom / camera)</h3>';
+    print '<p class="i2l-hint">Use the <b>LAN address as internal and external</b> URL - outside home the phone reaches it through Tailscale. '
+        . 'The kitchen tablet at home works as before. Tip: create a camera user with the "guest" role and enter it below, so the URLs do not contain the admin password.</p>';
+    print qq{<form method="post" action="index.cgi" data-ajax="false"><input type="hidden" name="action" value="save_stream"><table class="i2l-form">};
+    print '<tr><td>Stream login (optional)</td><td><input name="stream_user" value="' . H($g->{stream_user}) . '" size="14" data-role="none" placeholder="user" autocomplete="off"> '
+        . '<input type="password" name="stream_pass" value="" size="14" data-role="none" placeholder="' . (length($g->{stream_pass} // '') ? 'stored' : 'password') . '" autocomplete="new-password"></td>'
+        . '<td>empty = camera login of the plugin <button type="submit" class="i2l-btn" data-role="none">Save</button></td></tr></table></form>';
+    print '<table class="i2l-tab"><tr><th>Camera</th><th>Video stream (MJPEG)</th><th>Still image</th></tr>';
+    for my $cam (@{ $c->{cameras} }) {
+        my $u = Instar2Lox::cam_stream_urls($c, $cam);
+        my ($m, $sn) = map { my $x = $_; my $pe = Instar2Lox::urlenc($u->{pass}); $x =~ s/\Q$pe\E/*****/g if length $pe; $x } ($u->{mjpeg}, $u->{snap});
+        print '<tr><td><b>' . H($cam->{name}) . '</b><br><small>' . H($cam->{ip}) . (length $cam->{mqtt_id} ? ' - ' . H($cam->{mqtt_id}) : '') . '</small></td>'
+            . '<td><code>' . H($m) . '</code><br><button type="button" class="i2l-btn i2l-copy" data-role="none" data-u="' . H($u->{mjpeg}) . '">Copy</button></td>'
+            . '<td><code>' . H($sn) . '</code><br><button type="button" class="i2l-btn i2l-copy" data-role="none" data-u="' . H($u->{snap}) . '">Copy</button></td></tr>';
+    }
+    print '</table>';
+    print <<'JS';
+<script>
+document.querySelectorAll('.i2l-copy').forEach(function (b) {
+  b.addEventListener('click', function () {
+    var t = document.createElement('textarea'); t.value = b.getAttribute('data-u');
+    document.body.appendChild(t); t.select();
+    try { document.execCommand('copy'); b.textContent = 'Copied'; } catch (e) { b.textContent = 'Copy failed'; }
+    document.body.removeChild(t);
+    setTimeout(function () { b.textContent = 'Copy'; }, 1500);
+  });
+});
+</script>
+JS
 }
 
 sub page_settings {

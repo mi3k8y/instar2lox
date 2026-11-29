@@ -3,4 +3,6 @@
 PLUGIN=REPLACELBPPLUGINDIR
 if [ -f "$LBPDATA/$PLUGIN/alarmd.pid" ]; then kill "$(cat $LBPDATA/$PLUGIN/alarmd.pid)" 2>/dev/null || true; fi
 if [ -f "$LBPDATA/$PLUGIN/cloudd.pid" ]; then kill "$(cat $LBPDATA/$PLUGIN/cloudd.pid)" 2>/dev/null || true; fi
+# Remove the root helper (Tailscale itself stays installed - remove it with 'apt remove tailscale' if wanted).
+rm -f /usr/local/sbin/instar2lox-tailscale 2>/dev/null || true
 exit 0
