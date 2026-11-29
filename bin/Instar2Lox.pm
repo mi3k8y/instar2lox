@@ -47,6 +47,8 @@ my %DEFAULT_GLOBAL = (
     cloud_poll_sec     => 60,
     cloud_fast_sec     => 3,
     remote_routes      => '',
+    plate_udp_port     => 55557,
+    plate_api          => 'ms',
     stream_user        => '',
     stream_pass        => '',
     cloud_objects      => 'person',
@@ -381,11 +383,12 @@ sub ms_ip {
 }
 
 # Sends "prefix.key=value" datagrams. $pairs is an arrayref of [key, value].
+# Optional $port overrides the configured UDP port (plate numbers use their own port).
 sub udp_send {
-    my ($c, $pairs) = @_;
+    my ($c, $pairs, $port) = @_;
     return 0 unless @$pairs;
     my $ip = ms_ip($c) or return 0;
-    my $sock = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => $c->{global}{udp_port}, Proto => 'udp')
+    my $sock = IO::Socket::INET->new(PeerAddr => $ip, PeerPort => $port || $c->{global}{udp_port}, Proto => 'udp')
         or return 0;
     my $pre = $c->{global}{udp_prefix};
     for my $p (@$pairs) { $sock->send("$pre.$p->[0]=$p->[1]"); }
@@ -1020,6 +1023,88 @@ sub plates_parse {
 sub plates_text {
     my ($c) = @_;
     return join("\n", map { "$_->{plate} = $_->{name}" } @{ $c->{global}{cloud_plates} || [] });
+}
+
+# --- Watched plates managed from Loxone (api.cgi) -------------------------
+
+# Validates a plate name (Loxone input name part). Returns lower-case name or undef.
+sub plate_name_ok {
+    my ($n) = @_;
+    $n = lc($n // '');
+    $n =~ s/^\s+|\s+$//g;
+    return $n =~ /^[a-z0-9_]{1,32}$/ ? $n : undef;
+}
+
+# Validates and normalises a licence plate: upper case, spaces and dashes removed,
+# then only A-Z / 0-9, 2-10 characters. Returns the plate or undef.
+sub plate_value_ok {
+    my ($p) = @_;
+    $p = uc($p // '');
+    $p =~ s/[\s\-]+//g;
+    return $p =~ /^[A-Z0-9]{2,10}$/ ? $p : undef;
+}
+
+# name => "PLATE1,PLATE2" (several spellings of one car share a name)
+sub plates_by_name {
+    my ($c) = @_;
+    my %n;
+    for my $w (@{ $c->{global}{cloud_plates} || [] }) { push @{ $n{ $w->{name} } }, $w->{plate}; }
+    return { map { ($_ => join(',', @{ $n{$_} })) } keys %n };
+}
+
+# Sets the plate of a name (replaces all plates of that name). Returns (ok, message).
+sub plate_set {
+    my ($c, $name, $plate) = @_;
+    my @l = @{ $c->{global}{cloud_plates} || [] };
+    for my $w (@l) {
+        return (0, "plate $plate is already used by '$w->{name}'") if $w->{plate} eq $plate && $w->{name} ne $name;
+    }
+    @l = grep { $_->{name} ne $name } @l;
+    push @l, { plate => $plate, name => $name };
+    $c->{global}{cloud_plates} = \@l;
+    save_cfg($c);
+    return (1, "$name=$plate");
+}
+
+sub plate_remove {
+    my ($c, $name) = @_;
+    my @l = @{ $c->{global}{cloud_plates} || [] };
+    my @k = grep { $_->{name} ne $name } @l;
+    return (0, "no plate named '$name'") if @k == @l;
+    $c->{global}{cloud_plates} = \@k;
+    save_cfg($c);
+    return (1, "$name removed");
+}
+
+# Sends "prefix.plate.<name>.number=<PLATE>" for the given names (all if none given)
+# to the plate UDP port. A removed name gets an empty value.
+sub plate_numbers_udp {
+    my ($c, @names) = @_;
+    my $by = plates_by_name($c);
+    @names = sort keys %$by unless @names;
+    return 0 unless @names;
+    return udp_send($c, [ map { ["plate.$_.number", $by->{$_} // ''] } @names ], $c->{global}{plate_udp_port} || 55557);
+}
+
+# Is this client allowed to use api.cgi? mode: ms = Miniservers (+ LoxBerry itself), lan = any private address, off.
+sub api_client_ok {
+    my ($c, $addr) = @_;
+    my $mode = $c->{global}{plate_api} // 'ms';
+    return 0 if $mode eq 'off' || !defined $addr;
+    return 1 if $addr eq '127.0.0.1' || $addr eq '::1' || $addr eq (LoxBerry::System::get_localip() // '');
+    if ($mode eq 'lan') {
+        return 1 if $addr =~ /^(10\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.)/;
+        return 0;
+    }
+    my %ms = LoxBerry::System::get_miniservers();
+    for my $m (values %ms) {
+        my $h = $m->{IPAddress} // next;
+        $h =~ s/:\d+$//;
+        return 1 if $h eq $addr;
+        my $packed = gethostbyname($h);
+        return 1 if $packed && join('.', unpack('C4', $packed)) eq $addr;
+    }
+    return 0;
 }
 
 # Fields of a cloud alarm that look like a recognised plate / owner.

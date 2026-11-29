@@ -347,7 +347,11 @@ elsif ($action eq 'save_cloud') {
     $g->{cloud_poll_sec} = 15 if $g->{cloud_poll_sec} < 15;
     $g->{cloud_fast_sec} = int(P('cloud_fast_sec') || 3);
     $g->{cloud_fast_sec} = 2 if $g->{cloud_fast_sec} < 2;
+    my %old_names = map { ($_->{name} => 1) } @{ $g->{cloud_plates} || [] };
     $g->{cloud_plates}   = Instar2Lox::plates_parse(P('cloud_plates'));
+    $g->{plate_api}      = P('plate_api') =~ /^(ms|lan|off)$/ ? P('plate_api') : 'ms';
+    my $pp = int(P('plate_udp_port') || 55557);
+    $g->{plate_udp_port} = ($pp > 0 && $pp < 65536) ? $pp : 55557;
     $g->{cloud_objects}  = join(',', grep { P("obj_$_") eq '1' } map { $_->[0] } @Instar2Lox::CLOUD_OBJECTS);
     Instar2Lox::save_cfg($c);
     if ($g->{cloud_enable} && !(length $g->{cloud_user} && length $g->{cloud_pass})) {
@@ -355,6 +359,9 @@ elsif ($action eq 'save_cloud') {
     }
     Instar2Lox::start_cloudd() if $g->{cloud_enable};
     Instar2Lox::stop_cloudd() unless $g->{cloud_enable};
+    # Current plate numbers to Loxone (removed names get an empty value).
+    my %names = map { ($_->{name} => 1) } @{ $g->{cloud_plates} };
+    Instar2Lox::plate_numbers_udp($c, sort keys %{ { %old_names, %names } });
     push @ok, 'Cloud settings saved.';
     $page = 'cloud';
 }
@@ -789,7 +796,9 @@ sub page_cloud {
         . '</td><td>cloud false alarms are never sent</td></tr>';
     print '<tr><td>Watched licence plates</td><td><textarea name="cloud_plates" rows="4" cols="32" data-role="none" placeholder="1AB2345 = tesla">' . H(Instar2Lox::plates_text($c)) . '</textarea></td>'
         . '<td>one per line: <code>PLATE = name</code>. Loxone gets <code>' . $pre . '.plate.&lt;name&gt;=1</code> when the cloud recognises that plate. '
-        . 'Needs licence plate recognition in your INSTAR Cloud tariff.</td></tr>';
+        . 'Needs licence plate recognition in your INSTAR Cloud tariff. Plates can also be set from Loxone - see the <a href="index.cgi?page=loxone">Loxone</a> tab.</td></tr>';
+    print '<tr><td>Plates from Loxone (HTTP API)</td><td>' . sel('plate_api', $g->{plate_api} // 'ms', ms => 'Miniserver only', lan => 'any device in the LAN', off => 'disabled') . '</td><td>who may call <code>/plugins/instar2lox/api.cgi</code> (no LoxBerry login needed)</td></tr>';
+    print '<tr><td>Plate number UDP port</td><td><input name="plate_udp_port" value="' . H($g->{plate_udp_port} || 55557) . '" size="6" data-role="none"></td><td>current plate per name is sent as <code>' . $pre . '.plate.&lt;name&gt;.number=&lt;PLATE&gt;</code></td></tr>';
     print '</table><button type="submit" class="i2l-btn" data-role="none">Save cloud settings</button></form>';
 
     print '<h3>Checklist</h3><ol class="i2l-hint">'
@@ -1028,11 +1037,32 @@ sub page_loxone {
         print "<tr><td><code>$pre.plate.$_->{name}=\\v</code></td><td>pulse 1 = INSTAR Cloud recognised licence plate $_->{plate}</td></tr>" for @{ $c->{global}{cloud_plates} || [] };
     }
     print '</table>';
+    my $lip  = LoxBerry::System::get_localip() // 'loxberry';
+    my $pp   = H($c->{global}{plate_udp_port} || 55557);
+    my $mode = $c->{global}{plate_api} // 'ms';
+    print '<h2>Watched licence plates from Loxone</h2>';
+    print '<p>Create a <b>Virtual Output</b> with address <code>http://' . H($lip) . '</code> and one <b>Virtual Output Command</b> per action (HTTP GET, "Command for ON"). '
+        . 'No LoxBerry login is needed; access: <b>' . ($mode eq 'lan' ? 'any device in the LAN' : $mode eq 'off' ? 'disabled' : 'Miniserver only') . '</b> (Cloud AI tab).</p>';
+    print '<table class="i2l-tab"><tr><th>Command for ON</th><th>Effect</th></tr>';
+    print '<tr><td><code>/plugins/instar2lox/api.cgi?plate=mini&amp;value=EL858CY</code></td><td>set / replace the watched plate of <b>mini</b> (new names are created)</td></tr>';
+    print '<tr><td><code>/plugins/instar2lox/api.cgi?plate=mini&amp;action=remove</code></td><td>remove <b>mini</b></td></tr>';
+    print '<tr><td><code>/plugins/instar2lox/api.cgi?action=list</code></td><td>list all and send every current plate to Loxone again</td></tr>';
+    print '</table>';
+    print '<p class="i2l-hint">Name: a-z, 0-9, _ (max 32, upper case is converted to lower case). Plate: upper case, spaces and dashes removed, then 2-10 characters A-Z / 0-9 - anything else is rejected and logged (log "api"). '
+        . 'A plate can belong to one name only; setting a name replaces all its plates. The change is saved like a manual entry and watched from the next cloud poll.</p>';
+    print '<p>After each call the current plate is sent by UDP to port <b>' . $pp . '</b> as text <code>' . $pre . '.plate.&lt;name&gt;.number=&lt;PLATE&gt;</code> '
+        . '(empty after remove). Detection itself still arrives as <code>' . $pre . '.plate.&lt;name&gt;=1</code> on port ' . H($c->{global}{udp_port}) . '.</p>';
+    if (my @pl = @{ $c->{global}{cloud_plates} || [] }) {
+        my $by = Instar2Lox::plates_by_name($c);
+        print '<table class="i2l-tab"><tr><th>Name</th><th>Current plate</th><th>Detection input</th><th>Number (text, port ' . $pp . ')</th></tr>';
+        print '<tr><td>' . H($_) . '</td><td>' . H($by->{$_}) . "</td><td><code>$pre.plate." . H($_) . "=\\v</code></td><td><code>$pre.plate." . H($_) . '.number=&lt;PLATE&gt;</code></td></tr>' for sort keys %$by;
+        print '</table>';
+    }
     print '<h3>Kitchen tablet pop-up</h3><p>Connect <code>' . $pre . '.&lt;camera&gt;.alarm</code> through a comparator (&gt; 0) to the bell input of that camera\'s Intercom block. Night-only behaviour can stay in the camera alarm schedule or move into Loxone logic.</p>';
 }
 
 sub page_logs {
-    for my $l (['worker', 'Worker (polls, reboots, UDP)'], ['alarmd', 'Alarm listener'], ['cloudd', 'Cloud poller'], ['webui', 'Web UI']) {
+    for my $l (['worker', 'Worker (polls, reboots, UDP)'], ['alarmd', 'Alarm listener'], ['cloudd', 'Cloud poller'], ['api', 'HTTP API (plates)'], ['webui', 'Web UI']) {
         my $f = "$lbplogdir/$l->[0].log";
         my @lines;
         if (open(my $fh, '<', $f)) { @lines = <$fh>; close $fh; }

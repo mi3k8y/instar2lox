@@ -73,6 +73,22 @@ immediate tablet pop-up and `.person` / `.plate.<name>` where a verified result 
 An area used only for licence plate recordings can be excluded from `.alarm` under
 Cameras -> Edit -> **Alarms to Loxone**.
 
+## Watched plates from Loxone (HTTP API)
+
+Virtual Output with address `http://<loxberry-ip>`, one Virtual Output Command per action:
+
+| Command for ON | Effect |
+|---|---|
+| `/plugins/instar2lox/api.cgi?plate=mini&value=EL858CY` | set / replace the plate of `mini` |
+| `/plugins/instar2lox/api.cgi?plate=mini&action=remove` | remove `mini` |
+| `/plugins/instar2lox/api.cgi?action=list` | list all, send every plate again |
+
+Name: a-z, 0-9, `_` (max 32). Plate: upper case, spaces and dashes removed, then 2-10 characters
+A-Z / 0-9. Answers `OK ...` or `ERROR ...` (HTTP 400/403); errors are logged in the `api` log.
+After each call the current plate is sent by UDP (default port 55557) as
+`instar2lox.plate.<name>.number=<PLATE>` (empty after remove). Who may call the API is set on the
+Cloud AI tab: Miniserver only (default), any LAN device, or disabled.
+
 ## Remote access (Tailscale, optional)
 
 The Loxone app loads camera video directly from the camera; Loxone Remote Connect does not tunnel it.
@@ -106,6 +122,10 @@ you click Install, and stays installed if the plugin is removed.
 
 ## Changelog
 
+- **1.0.4** - Watched licence plates can be set, removed and listed from Loxone through an HTTP API
+  (`/plugins/instar2lox/api.cgi`, Miniserver virtual output, no LoxBerry login, access limited to the
+  Miniserver by default). Input is normalised and validated, invalid requests are rejected and logged.
+  The current plate per name is sent back by UDP (port 55557) as `instar2lox.plate.<name>.number=<PLATE>`.
 - **1.0.3** - Cloud AI polls adaptively: every 60 s when idle, every 3 s for 4 minutes after an MQTT alarm of an
   assigned camera and while the cloud is analysing; licence plates are only queried around vehicle alarms.
   Far fewer API calls, result in Loxone a few seconds after the cloud has it. API calls per day shown on the tab.
