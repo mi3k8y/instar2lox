@@ -20,6 +20,7 @@ require "$lbpbindir/Instar2Lox.pm";
 
 my $log = LoxBerry::Log->new(
     name => 'api', filename => "$lbplogdir/api.log", append => 1, addtime => 1, stderr => 0,
+    loglevel => 6,    # always log rejected and accepted calls, independent of the plugin log level
 );
 
 my $q    = CGI->new;
