@@ -1,6 +1,6 @@
 #!/usr/bin/perl
 # Instar2Lox - Web interface
-# Pages: cams (default), edit, mqtt, settings, loxone, logs
+# Pages: cams (default), edit, bulk, mqtt, cloud, local, remote, settings, loxone, logs
 
 use strict;
 use warnings;
@@ -31,6 +31,7 @@ my $action = $q->param('action') // '';
 my $id     = $q->param('id')     // '';
 my $c      = Instar2Lox::load_cfg();
 my (@ok, @err);
+my $show = '';    # camera whose analysed image is shown on the Local AI tab
 
 sub H { return Instar2Lox::html(@_); }
 sub P {
@@ -42,6 +43,23 @@ sub P {
 # ------------------------------------------------------------------------------
 # Downloads (must run before any HTML output)
 # ------------------------------------------------------------------------------
+
+if ($action eq 'local_img') {
+    # Last analysed still image of a camera (Local AI tab). Only ids of configured
+    # cameras are accepted, so no other file can be requested.
+    my $cam = Instar2Lox::find_cam($c, $id);
+    my $f   = $cam ? Instar2Lox::local_dir() . "/$cam->{id}.jpg" : '';
+    if ($f && open(my $fh, '<:raw', $f)) {
+        binmode(STDOUT, ':raw');
+        print "Content-Type: image/jpeg\nCache-Control: no-store\nContent-Length: " . (-s $f) . "\n\n";
+        local $/ = \65536;
+        print while <$fh>;
+        close $fh;
+    } else {
+        print "Status: 404 Not Found\nContent-Type: text/plain\n\nNo image\n";
+    }
+    exit;
+}
 
 if ($action eq 'download_viu') {
     my $pre  = $c->{global}{udp_prefix};
@@ -59,6 +77,11 @@ if ($action eq 'download_viu') {
         if ($c->{global}{cloud_enable}) {
             for my $k (Instar2Lox::cloud_wanted($c)) {
                 $xml .= qq{  <VirtualInUdpCmd Title="$n $k (cloud)" Comment="Pulse 1 = INSTAR Cloud detected a $k" Address="" Check="$pre.$cam->{id}.$k=\\v"$attrs/>\n};
+            }
+        }
+        if ($c->{global}{local_enable} && $cam->{local_ai}) {
+            for my $k (Instar2Lox::local_wanted($c)) {
+                $xml .= qq{  <VirtualInUdpCmd Title="$n $k (local AI)" Comment="Pulse, value = confidence in % that LoxBerry found a $k in the camera image" Address="" Check="$pre.$cam->{id}.local_$k=\\v"$attrs/>\n};
             }
         }
     }
@@ -388,6 +411,68 @@ elsif ($action eq 'cloud_test') {
     LOGINF('Cloud connection test: ' . ($ok ? 'OK' : $e));
     $page = 'cloud';
 }
+elsif ($action eq 'save_local') {
+    my $g = $c->{global};
+    my $clamp = sub { my ($v, $lo, $hi, $def) = @_; $v = $def unless $v =~ /^\d+$/; $v = $lo if $v < $lo; $v = $hi if $v > $hi; return int($v); };
+    $g->{local_enable}       = P('local_enable') eq '1' ? 1 : 0;
+    $g->{local_objects}      = join(',', grep { P("lobj_$_") eq '1' } map { $_->[0] } @Instar2Lox::LOCAL_OBJECTS);
+    $g->{local_threshold}    = $clamp->(P('local_threshold'), 30, 90, 50);
+    $g->{local_snapshots}    = $clamp->(P('local_snapshots'), 1, 5, 3);
+    $g->{local_cooldown_sec} = $clamp->(P('local_cooldown_sec'), 0, 300, 10);
+    $g->{local_tiles}        = P('local_tiles') eq '0' ? 0 : 1;
+    $g->{local_change}       = P('local_change') eq '0' ? 0 : 1;
+    $g->{local_change_min}   = $clamp->(P('local_change_min'), 5, 80, 25);
+    $g->{local_ref_min}      = $clamp->(P('local_ref_min'), 1, 30, 5);
+    my $n = 0;
+    for my $cam (@{ $c->{cameras} }) {
+        $cam->{local_ai} = P("lcam_$cam->{id}") eq '1' ? 1 : 0;
+        $n += $cam->{local_ai};
+    }
+    Instar2Lox::save_cfg($c);
+    push @ok, 'Local AI settings saved.';
+    if ($g->{local_enable}) {
+        push @err, 'Local AI is enabled, but there is no detector binary for this CPU.' unless Instar2Lox::local_bin();
+        push @err, 'Local AI is enabled, but no camera is selected.' unless $n;
+        push @err, 'Local AI is enabled, but no object is selected to be sent to Loxone.' unless Instar2Lox::local_wanted($c);
+        push @err, 'Local AI is started by MQTT alarms, but the alarm listener is disabled (Settings).' unless $g->{alarm_enable};
+    }
+    $page = 'local';
+}
+elsif ($action eq 'local_selftest') {
+    my ($r, $e) = Instar2Lox::local_selftest();
+    Instar2Lox::local_state_update(sub { $_[0]{selftest} = { time => time(), ok => $r ? 1 : 0, error => $e, ms => $r ? $r->{ms} : 0, load_ms => $r ? $r->{load_ms} : 0 }; });
+    if ($r) { push @ok, "Detector works: one full analysis (whole image + 6 tiles) takes $r->{ms} ms on this LoxBerry (one CPU core)."; }
+    else    { push @err, "Detector self-test failed: $e"; }
+    LOGINF('Local AI self-test: ' . ($r ? "OK, $r->{ms} ms" : $e));
+    $page = 'local';
+}
+elsif ($action eq 'local_ref') {
+    my (@done, @fail);
+    for my $cam (grep { $_->{local_ai} || $_->{id} eq $id } @{ $c->{cameras} }) {
+        my ($ok, $e) = Instar2Lox::local_ref_update($c, $cam);
+        if ($ok) { push @done, $cam->{name}; } else { push @fail, "$cam->{name} ($e)"; }
+    }
+    push @ok, 'New reference image taken: ' . join(', ', @done) . '. It is used for analyses that start at least 20 s from now.' if @done;
+    push @err, 'No reference image: ' . join(', ', @fail) if @fail;
+    push @err, 'No camera is selected for Local AI.' unless @done || @fail;
+    $page = 'local';
+}
+elsif ($action eq 'local_test') {
+    my $cam = Instar2Lox::find_cam($c, $id);
+    if ($cam) {
+        my $r = Instar2Lox::local_detect($c, $cam);
+        Instar2Lox::local_store($cam, $r, 'test', 0);
+        if ($r->{ok}) {
+            push @ok, "'$cam->{name}': person $r->{person} %, vehicle $r->{vehicle} %, animal $r->{animal} % - $r->{snapshots} image(s) in $r->{ms} ms"
+                . (@{ $r->{hit} } ? '. Would be sent to Loxone: ' . join(', ', @{ $r->{hit} }) . '.' : '. Nothing would be sent to Loxone.')
+                . ($r->{unchanged} ? " Ignored as unchanged: $r->{unchanged} object(s)." : '')
+                . ($c->{global}{local_change} && $r->{ref_age} < 0 ? ' No reference image yet, so the change check was skipped.' : '');
+        } else { push @err, "'$cam->{name}': $r->{error}"; }
+        LOGINF("Local AI test '$cam->{name}': " . ($r->{ok} ? "person $r->{person}, vehicle $r->{vehicle}, animal $r->{animal}, $r->{ms} ms" : $r->{error}));
+        $show = $cam->{id};
+    }
+    $page = 'local';
+}
 elsif ($action eq 'cloudd_restart') {
     Instar2Lox::stop_cloudd();
     sleep 2;
@@ -406,6 +491,7 @@ elsif ($action eq 'alarmd_restart') {
 
 $c = Instar2Lox::load_cfg();
 my $st = Instar2Lox::read_state();
+$show ||= P('show');
 
 # ------------------------------------------------------------------------------
 # Output
@@ -414,9 +500,9 @@ my $st = Instar2Lox::read_state();
 LoxBerry::Web::lbheader("INSTAR2Lox V$version", '', 'help.html');
 binmode(STDOUT, ':encoding(UTF-8)');
 print css();
-my %tabs = (cams => 'Cameras', bulk => 'Bulk settings', mqtt => 'MQTT &amp; Alarms', cloud => 'Cloud AI', remote => 'Remote access', settings => 'Settings', loxone => 'Loxone', logs => 'Logs');
+my %tabs = (cams => 'Cameras', bulk => 'Bulk settings', mqtt => 'MQTT &amp; Alarms', cloud => 'Cloud AI', local => 'Local AI', remote => 'Remote access', settings => 'Settings', loxone => 'Loxone', logs => 'Logs');
 print '<div class="i2l-nav">';
-for my $t (qw(cams bulk mqtt cloud remote settings loxone logs)) {
+for my $t (qw(cams bulk mqtt cloud local remote settings loxone logs)) {
     my $cls = ($page eq $t || ($t eq 'cams' && $page eq 'edit')) ? ' class="active"' : '';
     print qq{<a href="index.cgi?page=$t"$cls>$tabs{$t}</a>};
 }
@@ -428,6 +514,7 @@ if    ($page eq 'edit')     { page_edit(); }
 elsif ($page eq 'bulk')     { page_bulk(); }
 elsif ($page eq 'mqtt')     { page_mqtt(); }
 elsif ($page eq 'cloud')    { page_cloud(); }
+elsif ($page eq 'local')    { page_local(); }
 elsif ($page eq 'remote')   { page_remote(); }
 elsif ($page eq 'settings') { page_settings(); }
 elsif ($page eq 'loxone')   { page_loxone(); }
@@ -880,6 +967,91 @@ sub page_cloud {
     }
 }
 
+sub page_local {
+    my $g    = $c->{global};
+    my $ls   = Instar2Lox::local_state();
+    my $bin  = Instar2Lox::local_bin();
+    my $arch = Instar2Lox::local_arch();
+    my %want = map { ($_ => 1) } Instar2Lox::local_wanted($c);
+    my $pre  = H($g->{udp_prefix});
+    my $thr  = $g->{local_threshold} || 50;
+    print '<h2>Local object detection</h2>';
+    print '<p class="i2l-hint">After an MQTT alarm LoxBerry fetches still images from the camera and looks for persons, vehicles and animals itself - no cloud, no upload, '
+        . 'result within a few seconds. Loxone gets <code>' . $pre . '.&lt;camera&gt;.local_person=&lt;confidence in %&gt;</code> only when an object is found; wind, rain, insects and light '
+        . 'changes send nothing. The detector is a small neural network (NanoDet-m) running on the CPU: it is less accurate than the INSTAR Cloud, weaker in infrared night images '
+        . 'and for objects that are far away. Use <b>Test now</b> to see what it finds in the current image of a camera.</p>';
+    print '<p class="i2l-hint"><b>Change check:</b> every few minutes the plugin keeps a reference image of each selected camera, taken while the camera reports no alarm. '
+        . 'An object counts only if its part of the image differs from that reference - a shrub, a stone or a chair that the network takes for a person is in both images and is ignored. '
+        . 'To try it: press <b>Take reference images</b> while nobody is in view, wait 20 s, walk into the view and press <b>Test now</b>.</p>';
+    my $stt = $ls->{selftest} || {};
+    print '<table class="i2l-form">';
+    print '<tr><td>Detector</td><td>' . ($bin ? '<span class="b green">available</span> ' . H($arch) : '<span class="b red">not available</span> for this CPU (' . H((POSIX::uname())[4] // '?') . ')')
+        . ' ' . btn('local_selftest', 'Self-test') . '</td></tr>';
+    print '<tr><td>Last self-test</td><td>' . Instar2Lox::fmt_time($stt->{time}) . ' '
+        . ($stt->{ok} ? '<span class="b green">OK</span> ' . int($stt->{ms}) . ' ms per full analysis (whole image + 6 tiles)' : '<span class="b red">failed</span> ' . H($stt->{error})) . '</td></tr>' if $stt->{time};
+    print '<tr><td>Started by</td><td>' . ($g->{alarm_enable} ? 'MQTT alarms of the selected cameras' . (Instar2Lox::alarmd_pid() ? '' : ' - <span class="b red">alarm listener not running</span>') : '<span class="b red">alarm listener disabled</span> (Settings)')
+        . '</td></tr>';
+    print '</table>';
+
+    print qq{<form method="post" action="index.cgi" data-ajax="false"><input type="hidden" name="action" value="save_local">};
+    print '<h3>Settings</h3><table class="i2l-form">';
+    print '<tr><td>Local object detection</td><td>' . sel('local_enable', $g->{local_enable} ? 1 : 0, 0 => 'disabled', 1 => 'enabled') . '</td><td></td></tr>';
+    print '<tr><td>Send to Loxone</td><td>' . join(' ', map { '<label><input type="checkbox" name="lobj_' . $_->[0] . '" value="1" data-role="none"' . ($want{ $_->[0] } ? ' checked' : '') . '> ' . $_->[1] . '</label>' } @Instar2Lox::LOCAL_OBJECTS)
+        . '</td><td>vehicle = car, bus, truck, motorcycle, bicycle</td></tr>';
+    print '<tr><td>Minimum confidence</td><td>' . sel('local_threshold', $thr, map { ($_ => "$_ %") } 30, 35, 40, 45, 50, 55, 60, 65, 70, 75, 80, 90) . '</td><td>lower = finds more, but more false alarms; 50 % is a good start</td></tr>';
+    print '<tr><td>Images per alarm</td><td>' . sel('local_snapshots', $g->{local_snapshots} || 3, map { ($_ => $_) } 1 .. 5) . '</td><td>taken 0.7 s apart; the analysis stops at the first image with an object</td></tr>';
+    print '<tr><td>Detail</td><td>' . sel('local_tiles', $g->{local_tiles} ? 1 : 0, 1 => 'whole image + 6 tiles', 0 => 'whole image only') . '</td><td>tiles find small / distant objects, but take 7 times longer</td></tr>';
+    print '<tr><td>Change check</td><td>' . sel('local_change', $g->{local_change} ? 1 : 0, 1 => 'on - ignore what is also in the reference image', 0 => 'off') . '</td><td>recommended; removes false alarms from things that are always there</td></tr>';
+    print '<tr><td>Minimum change</td><td>' . sel('local_change_min', $g->{local_change_min} || 25, map { ($_ => "$_ %") } 10, 15, 20, 25, 30, 40, 50) . '</td><td>share of the object box that must differ from the reference image</td></tr>';
+    print '<tr><td>New reference image every</td><td>' . sel('local_ref_min', $g->{local_ref_min} || 5, map { ($_ => "$_ min") } 2, 3, 5, 10, 15) . '</td><td>only while the camera has been quiet for 45 s; kept in memory, not on the SD card</td></tr>';
+    print '<tr><td>Pause per camera</td><td>' . sel('local_cooldown_sec', $g->{local_cooldown_sec} // 10, map { ($_ => "$_ s") } 0, 5, 10, 20, 30, 60, 120) . '</td><td>minimum time between two analyses of the same camera</td></tr>';
+    print '<tr><td>Cameras</td><td colspan="2" class="i2l-camsel">' . join('', map { '<label><input type="checkbox" name="lcam_' . H($_->{id}) . '" value="1" data-role="none"' . ($_->{local_ai} ? ' checked' : '') . '> ' . H($_->{name}) . '</label>' } @{ $c->{cameras} }) . '</td></tr>';
+    print '</table><p><button type="submit" class="i2l-btn" data-role="none">Save</button></p></form>';
+
+    print '<h3>Cameras</h3><table class="i2l-tab"><tr><th>Camera</th><th>Local AI</th><th>Reference image</th><th>Last analysis</th><th>Result</th><th>Alarms analysed / with object</th><th></th></tr>';
+    for my $cam (@{ $c->{cameras} }) {
+        my $e = $ls->{cams}{ $cam->{id} } || {};
+        my $l = $e->{last};
+        my $res = '-';
+        if ($l) {
+            $res = $l->{ok}
+                ? join(' ', map { my $v = $l->{ $_->[0] } // 0; '<span class="b ' . ($v >= ($l->{threshold} || $thr) ? ($want{ $_->[0] } ? 'red' : 'amber') : 'grey') . '">' . lc($_->[1]) . " $v %</span>" } @Instar2Lox::LOCAL_OBJECTS)
+                  . ' <small>' . int($l->{snapshots} // 0) . ' image(s), ' . int($l->{ms} // 0) . ' ms'
+                  . ($l->{unchanged} ? ', ' . int($l->{unchanged}) . ' unchanged ignored' : '') . '</small>'
+                : '<span class="b red">error</span> ' . H($l->{error});
+        }
+        print '<tr><td>' . H($cam->{name}) . '</td><td>' . ($cam->{local_ai} ? ($g->{local_enable} ? '<span class="b green">on</span>' : '<span class="b grey">selected</span>') : '<span class="b grey">off</span>') . '</td>'
+            . '<td>' . do { my $ra = Instar2Lox::local_ref_age($cam); defined $ra ? ($ra < 90 ? "$ra s old" : int($ra / 60) . ' min old') : '-' } . '</td>'
+            . '<td>' . ($l ? Instar2Lox::fmt_time($l->{time}) . ' <small>' . H($l->{source} eq 'test' ? 'test' : 'alarm, trigger ' . int($l->{trigger} // 0)) . '</small>' : '-') . '</td>'
+            . "<td>$res</td><td>" . int($e->{runs} // 0) . ' / ' . int($e->{hits} // 0) . ($e->{errors} ? ' <small>(' . int($e->{errors}) . ' failed)</small>' : '') . '</td>'
+            . '<td class="act">' . btn('local_test', 'Test now', { id => $cam->{id} })
+            . ($l && $l->{ok} ? ' <a class="i2l-btn" href="index.cgi?page=local&amp;show=' . H($cam->{id}) . '">Show image</a>' : '') . '</td></tr>';
+    }
+    print '</table>';
+    print '<p>' . btn('local_ref', 'Take reference images') . '</p>';
+    print '<p class="i2l-hint">Red = would be sent to Loxone, amber = found but not selected above, grey = below the minimum confidence. "Test now" only shows the result, it sends nothing to Loxone.</p>';
+
+    my $cam = length $show ? Instar2Lox::find_cam($c, $show) : undef;
+    my $l   = $cam ? ($ls->{cams}{ $cam->{id} } || {})->{last} : undef;
+    if ($l && $l->{ok} && $l->{w} && $l->{h}) {
+        print '<h3>' . H($cam->{name}) . ' - analysed image, ' . Instar2Lox::fmt_time($l->{time}) . '</h3>';
+        print '<div class="i2l-shot"><img src="index.cgi?action=local_img&amp;id=' . H($cam->{id}) . '&amp;t=' . int($l->{time}) . int($l->{ms} // 0) . '" alt="">';
+        for my $o (@{ $l->{objects} || [] }) {
+            my ($x, $y, $w, $h) = @{ $o->{box} || [] };
+            next unless defined $h;
+            my $pc = int(($o->{score} // 0) * 100 + 0.5);
+            my $cls = $o->{static} ? 'weak' : $pc >= ($l->{threshold} || $thr) ? H($o->{group}) : 'weak';
+            my $chg = defined $o->{change} ? ($o->{static} ? ', unchanged' : ', changed ' . int($o->{change} * 100 + 0.5) . ' %') : '';
+            printf '<div class="i2l-box %s" style="left:%.2f%%;top:%.2f%%;width:%.2f%%;height:%.2f%%"><span>%s %d %%%s</span></div>',
+                $cls, 100 * $x / $l->{w}, 100 * $y / $l->{h}, 100 * $w / $l->{w}, 100 * $h / $l->{h}, H($o->{label}), $pc, $chg;
+        }
+        print '</div>';
+        print '<p class="i2l-hint">Dashed boxes do not count: below the minimum confidence, or unchanged against the reference image'
+            . ($l->{ref_age} >= 0 ? ' (taken ' . ($l->{ref_age} < 90 ? int($l->{ref_age}) . ' s' : int($l->{ref_age} / 60) . ' min') . ' before this image)' : ' (none was available for this analysis)')
+            . '. The image is stored only on this LoxBerry and replaced by the next analysis of the camera.</p>';
+    }
+}
+
 sub page_remote {
     my $g  = $c->{global};
     my $ti = Instar2Lox::ts_info();
@@ -1032,6 +1204,9 @@ sub page_loxone {
         if ($c->{global}{cloud_enable}) {
             print "<tr><td><code>$pre.$i.$_=\\v</code></td><td>$n: pulse 1 = INSTAR Cloud detected a $_ (verified, arrives after the video upload)</td></tr>" for Instar2Lox::cloud_wanted($c);
         }
+        if ($c->{global}{local_enable} && $cam->{local_ai}) {
+            print "<tr><td><code>$pre.$i.local_$_=\\v</code></td><td>$n: pulse, value = confidence in % that LoxBerry found a $_ in the camera image (Local AI, a few seconds after the alarm)</td></tr>" for Instar2Lox::local_wanted($c);
+        }
     }
     if ($c->{global}{cloud_enable}) {
         print "<tr><td><code>$pre.plate.$_->{name}=\\v</code></td><td>pulse 1 = INSTAR Cloud recognised licence plate $_->{plate}</td></tr>" for @{ $c->{global}{cloud_plates} || [] };
@@ -1096,6 +1271,10 @@ sub css {
 .i2l-groups{display:flex;flex-wrap:wrap;gap:8px 40px}.i2l-group h3{margin:10px 0 4px}
 .i2l-camsel label{display:inline-block;min-width:260px;margin:0 12px 6px 0;white-space:nowrap}
 .i2l-matrix td,.i2l-matrix th{white-space:nowrap}.i2l-grp td{background:#eef3e8;font-weight:bold}.i2l-diff td{background:#fff7e6}
+.i2l-shot{position:relative;display:inline-block;max-width:100%;line-height:0}.i2l-shot img{max-width:100%;height:auto;display:block}
+.i2l-box{position:absolute;border:2px solid #e02020;box-sizing:border-box}.i2l-box.vehicle{border-color:#2060e0}.i2l-box.animal{border-color:#e09000}.i2l-box.weak{border:1px dashed #ddd}
+.i2l-box span{position:absolute;left:-2px;top:-17px;font-size:11px;line-height:15px;padding:0 4px;background:#e02020;color:#fff;white-space:nowrap}
+.i2l-box.vehicle span{background:#2060e0}.i2l-box.animal span{background:#e09000}.i2l-box.weak span{background:#888}
 .i2l-foot{font-size:.75em;color:#aaa;margin-top:24px}
 </style>
 CSS

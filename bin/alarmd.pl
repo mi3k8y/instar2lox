@@ -14,6 +14,7 @@ use strict;
 use warnings;
 use JSON;
 use Time::HiRes qw(time);
+use POSIX qw(:sys_wait_h);
 use LoxBerry::System;
 use LoxBerry::Log;
 
@@ -50,6 +51,12 @@ my %last_sent;   # cam_id => epoch of the last alarm forwarded to Loxone
 my %traffic;     # topic ID (2nd level) => { last, count, last_topic }
 my ($traffic_dirty, $traffic_saved) = (0, 0);
 my ($sub_topic, $alarm_re);
+my %local_pid;   # child pid => cam_id of a running local object detection
+my %local_run;   # cam_id => { pid, start }
+my %local_last;  # cam_id => epoch of the last local detection started
+my %seen_alarm;  # cam_id => epoch of the last alarm message of any kind
+my %ref_next;    # cam_id => epoch when its next reference image is due
+my $ref_check = 0;   # epoch of the next look at %ref_next
 
 # Subscribe to the whole prefix (e.g. instar/#) so every camera that talks to the
 # broker is visible in the UI; alarms are filtered with the configured pattern.
@@ -112,6 +119,89 @@ sub save_alarm {
     Instar2Lox::save_json_atomic($Instar2Lox::ALARM_FILE, $as);
 }
 
+# Local AI: analyse still images of the camera in a child process, so the MQTT
+# loop keeps running. One detection per camera and two in total at a time -
+# further alarms of that camera during the analysis are covered by its snapshots.
+sub start_local {
+    my ($cam, $val) = @_;
+    my $id  = $cam->{id};
+    my $now = time();
+    return if $local_run{$id} || (grep { $_ ne '_ref' } keys %local_run) >= 2;
+    return if $local_last{$id} && $now - $local_last{$id} < ($c->{global}{local_cooldown_sec} // 10);
+    my $pid = fork();
+    unless (defined $pid) { LOGERR("Local AI: fork failed: $!"); return; }
+    if ($pid) {
+        $local_pid{$pid} = $id; $local_run{$id} = { pid => $pid, start => $now }; $local_last{$id} = $now;
+        return;
+    }
+    # Child. Must never touch the MQTT connection or the pid file of the parent
+    # and always leaves with _exit (no END blocks, no destructors).
+    $SIG{__DIE__} = 'DEFAULT'; $SIG{TERM} = $SIG{INT} = 'DEFAULT';
+    eval {
+        my $r = Instar2Lox::local_detect($c, $cam);
+        Instar2Lox::local_store($cam, $r, 'alarm', $val);
+        if (!$r->{ok}) {
+            LOGWARN("Local AI '$cam->{name}': $r->{error}");
+        } else {
+            my @hit = @{ $r->{hit} };
+            LOGINF("Local AI '$cam->{name}' trigger=$val: person $r->{person} %, vehicle $r->{vehicle} %, animal $r->{animal} % "
+                . "($r->{snapshots} image(s), $r->{ms} ms"
+                . ($r->{unchanged} ? ", $r->{unchanged} unchanged object(s) ignored" : '')
+                . ($r->{ref_age} >= 0 ? ", reference $r->{ref_age} s old" : ', no reference') . ')'
+                . (@hit ? ' -> ' . join(', ', @hit) : ''));
+            if (@hit) {
+                Instar2Lox::udp_send($c, [map { ["$id.local_$_", $r->{$_}] } @hit]) or LOGERR("UDP send failed");
+                select(undef, undef, undef, $c->{global}{alarm_pulse_sec} || 2);
+                Instar2Lox::udp_send($c, [map { ["$id.local_$_", 0] } @hit]);
+            }
+        }
+        1;
+    } or LOGERR("Local AI '$cam->{name}' failed: $@");
+    POSIX::_exit(0);
+}
+
+# Local AI change check: every local_ref_min minutes take a fresh reference
+# image of each Local AI camera that has been quiet for 45 seconds. Done in a
+# child process, because an unreachable camera blocks for the HTTP timeout.
+sub refresh_refs {
+    my $g   = $c->{global};
+    my $now = time();
+    return if $now < $ref_check || $local_run{_ref};
+    $ref_check = $now + 5;
+    return unless $g->{local_change};
+    # A camera that is due but not quiet stays due and is taken as soon as it is.
+    my @cams = grep { $_->{local_ai} && $now >= ($ref_next{ $_->{id} } // 0)
+                      && $now - ($seen_alarm{ $_->{id} } // 0) > 45 && !$local_run{ $_->{id} } } @{ $c->{cameras} };
+    return unless @cams;
+    $ref_next{ $_->{id} } = $now + 60 * ($g->{local_ref_min} || 5) for @cams;
+    my $pid = fork();
+    return unless defined $pid;
+    if ($pid) { $local_pid{$pid} = '_ref'; $local_run{_ref} = { pid => $pid, start => $now }; return; }
+    $SIG{__DIE__} = 'DEFAULT'; $SIG{TERM} = $SIG{INT} = 'DEFAULT';
+    eval {
+        for my $cam (@cams) {
+            my ($ok, $e) = Instar2Lox::local_ref_update($c, $cam);
+            LOGWARN("Local AI reference image '$cam->{name}': $e") unless $ok;
+        }
+        1;
+    };
+    POSIX::_exit(0);
+}
+
+sub reap_local {
+    while ((my $k = waitpid(-1, WNOHANG)) > 0) {
+        my $id = delete $local_pid{$k};
+        delete $local_run{$id} if defined $id;
+    }
+    my $t = time();
+    for my $id (keys %local_run) {
+        next if $t - $local_run{$id}{start} < 90;
+        LOGWARN("Local AI: analysis of '$id' did not finish in 90 s - stopped");
+        kill('KILL', $local_run{$id}{pid});
+        delete $local_pid{ $local_run{$id}{pid} }; delete $local_run{$id};
+    }
+}
+
 sub on_message {
     my ($topic, $msg) = @_;
     my @parts = split m{/}, $topic;
@@ -138,6 +228,7 @@ sub on_message {
         return;
     }
     return unless $val > 0;
+    $seen_alarm{ $cam->{id} } = time();
     save_alarm($cam->{id}, $val, $topic);
     # Areas not forwarded for this camera (e.g. a road area used only for
     # licence plate recordings in the cloud) are counted but not sent.
@@ -147,6 +238,7 @@ sub on_message {
         Instar2Lox::save_json_atomic($Instar2Lox::ALARM_FILE, $as);
         return;
     }
+    start_local($cam, $val) if $c->{global}{local_enable} && $cam->{local_ai};
     # Cooldown: a camera that triggers every few seconds (tree, insects, rain)
     # must not make the Intercom ring non-stop. Alarms are still counted.
     my $cd = $c->{global}{alarm_cooldown_sec} // 30;
@@ -181,6 +273,8 @@ $mqtt->subscribe($sub_topic => \&on_any);
 while ($running) {
     eval { $mqtt->tick(0.5); 1 } or do { LOGWARN("MQTT error: $@"); sleep 5; };
     my $t = time();
+    reap_local() if %local_run;
+    refresh_refs();
     for my $id (keys %pending) {
         next if $pending{$id} > $t;
         Instar2Lox::udp_send($c, [["$id.alarm", 0]]);

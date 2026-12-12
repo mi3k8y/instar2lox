@@ -11,6 +11,7 @@ use JSON;
 use Fcntl qw(:flock);
 use IO::Socket::INET;
 use POSIX qw(strftime);
+use Time::HiRes ();
 use LoxBerry::System;
 
 our $CFG_FILE   = "$lbpconfigdir/instar2lox.json";
@@ -21,6 +22,7 @@ our $PID_FILE   = "$lbpdatadir/alarmd.pid";
 our $CLOUD_PID  = "$lbpdatadir/cloudd.pid";
 our $CLOUD_FILE = "$lbpdatadir/cloud_state.json";
 our $CLOUD_API  = 'https://api.cloud.instar.de/api/v1';
+our $LOCAL_FILE = "$lbpdatadir/local_state.json";
 
 # Values sent to Loxone follow one rule: 0 = everything fine, so that the
 # default value of a Virtual Input after a Miniserver restart is "no problem".
@@ -54,6 +56,15 @@ my %DEFAULT_GLOBAL = (
     cloud_objects      => 'person',
     cloud_map          => {},
     cloud_plates       => [],
+    local_enable       => 0,
+    local_objects      => 'person',
+    local_threshold    => 50,
+    local_snapshots    => 3,
+    local_tiles        => 1,
+    local_cooldown_sec => 10,
+    local_change       => 1,
+    local_change_min   => 25,
+    local_ref_min      => 5,
 );
 
 # --------------------------------------------------------------------------
@@ -91,6 +102,7 @@ sub load_cfg {
         $cam->{user}    //= '';
         $cam->{pass}    //= '';
         $cam->{mqtt_id} //= '';
+        $cam->{local_ai} //= 0;
         $cam->{reboot}  ||= { mode => 'off' };
         $cam->{reboot}{mode} ||= 'off';
         $cam->{reboot}{hour}   //= 3;
@@ -1163,6 +1175,226 @@ sub cloud_target {
     return $m if length $m && find_cam($c, $m);
     my $g = cloud_guess($c, $name);
     return length $g ? $g : 'cloud' . int($cam_id // 0);
+}
+
+# --------------------------------------------------------------------------
+# Local AI: object detection on LoxBerry itself.
+# After an MQTT alarm the plugin fetches up to local_snapshots still images
+# from the camera and runs the bundled static detector bin/detect/<arch>/i2l-detect
+# (NanoDet-m on ncnn, COCO classes) on them. No cloud, no extra packages.
+# Result to Loxone: <prefix>.<camera>.local_person=<confidence in %> (also
+# local_vehicle / local_animal), reset to 0 after alarm_pulse_sec.
+# --------------------------------------------------------------------------
+
+our @LOCAL_OBJECTS = (['person', 'Person'], ['vehicle', 'Vehicle'], ['animal', 'Animal']);
+
+sub local_wanted {
+    my ($c) = @_;
+    my %w = map { ($_ => 1) } grep { length } split /[,\s]+/, ($c->{global}{local_objects} // '');
+    return grep { $w{$_} } map { $_->[0] } @LOCAL_OBJECTS;
+}
+
+# Folder name of the detector binary for this machine ('' = not supported).
+sub local_arch {
+    my $m = (POSIX::uname())[4] // '';
+    return 'armv7'   if $m =~ /^armv[78]/;
+    return 'aarch64' if $m =~ /^(aarch64|arm64)/;
+    return 'x86_64'  if $m =~ /^(x86_64|amd64)/;
+    return '';
+}
+
+sub local_bin {
+    my $a = local_arch() or return '';
+    my $b = "$lbpbindir/detect/$a/i2l-detect";
+    return -f $b ? $b : '';
+}
+
+sub local_model_dir { return "$lbpbindir/detect/model"; }
+
+# Private folder for the analysed snapshots (one file per camera).
+sub local_dir {
+    my $d = "$lbpdatadir/local";
+    unless (-d $d) { mkdir $d; chmod 0700, $d; }
+    return $d;
+}
+
+# Reference ("idle") images live in RAM: they are rewritten every few minutes
+# and must not wear out the SD card.
+sub local_ref_dir {
+    my $d = -d '/dev/shm' && -w '/dev/shm' ? '/dev/shm/instar2lox' : local_dir();
+    unless (-d $d) { mkdir $d; chmod 0700, $d; }
+    return -d $d ? $d : local_dir();
+}
+
+# Takes a new reference image of the camera. The previous one is kept as
+# <id>.ref.old.jpg, see local_ref_for(). Returns (ok, error).
+sub local_ref_update {
+    my ($c, $cam) = @_;
+    my $d   = local_ref_dir();
+    my $ref = "$d/$cam->{id}.ref.jpg";
+    my $tmp = "$ref.$$";
+    my ($ok, $e) = local_snapshot($c, $cam, $tmp);
+    unless ($ok) { unlink $tmp; return (0, $e); }
+    rename($ref, "$d/$cam->{id}.ref.old.jpg") if -f $ref;
+    rename($tmp, $ref) or return (0, "Reference: $!");
+    return (1, '');
+}
+
+# Reference image to compare an image taken at $t with. The newest one may have
+# been taken while the person who caused the alarm was already in view, so it
+# is used only if it is at least 20 s older than $t; otherwise the previous one.
+# References older than 30 min are useless (light has changed). Returns
+# (file, age in seconds) or an empty list.
+sub local_ref_for {
+    my ($cam, $t) = @_;
+    my $d = local_ref_dir();
+    for my $f ("$d/$cam->{id}.ref.jpg", "$d/$cam->{id}.ref.old.jpg") {
+        my $m = (stat $f)[9] or next;
+        my $age = $t - $m;
+        return ($f, int($age)) if $age >= 20 && $age <= 1800;
+    }
+    return;
+}
+
+# Age in seconds of the newest reference image of the camera, undef if none.
+sub local_ref_age {
+    my ($cam) = @_;
+    my $m = (stat(local_ref_dir() . "/$cam->{id}.ref.jpg"))[9] or return;
+    return int(time() - $m);
+}
+
+# Runs the detector with the given arguments (no shell). Returns (result, error).
+sub local_run {
+    my ($timeout, @args) = @_;
+    my $bin = local_bin() or return (undef, 'No detector binary for this CPU (' . ((POSIX::uname())[4] // '?') . ')');
+    chmod 0755, $bin unless -x $bin;
+    my ($out, $pid) = ('', 0);
+    my $ok = eval {
+        local $SIG{ALRM} = sub { die "timeout\n" };
+        alarm($timeout || 60);
+        $pid = open(my $ph, '-|', $bin, '--model', local_model_dir(), @args) or die "cannot start detector: $!\n";
+        local $/; $out = <$ph> // '';
+        close $ph;
+        alarm(0);
+        1;
+    };
+    alarm(0);
+    unless ($ok) {
+        my $e = $@ || 'failed'; chomp $e;
+        kill('KILL', $pid) if $pid;
+        return (undef, "Detector $e");
+    }
+    my $r = eval { decode_json($out) };
+    return (undef, 'Detector gave no result (exit ' . ($? >> 8) . ', signal ' . ($? & 127) . ')') unless ref $r eq 'HASH';
+    return (undef, $r->{error} // 'Detector failed') unless $r->{ok};
+    return ($r, '');
+}
+
+sub local_selftest { return local_run(120, '--selftest'); }
+
+# Saves the camera's current still image to $file. Returns (ok, error).
+sub local_snapshot {
+    my ($c, $cam, $file) = @_;
+    require LWP::UserAgent;
+    my ($u, $p) = cam_creds($c, $cam);
+    my $url = cam_base($cam) . '/tmpfs/snap.jpg?usr=' . urlenc($u) . '&pwd=' . urlenc($p);
+    my $ua = LWP::UserAgent->new(timeout => $c->{global}{http_timeout} || 5);
+    $ua->agent('instar2lox');
+    my $res = $ua->get($url, ':content_file' => $file);
+    return (0, 'Snapshot: HTTP ' . $res->status_line) unless $res->is_success;
+    return (0, 'Snapshot: empty image') unless -s $file && -s _ > 1000;
+    return (1, '');
+}
+
+# Takes up to local_snapshots still images of one camera and analyses each;
+# stops at the first image with a wanted object above the threshold. The image
+# with the best score is kept as <local_dir>/<id>.jpg for the web UI.
+# With the change check on, an object counts only if at least local_change_min
+# percent of its box differs from the camera's reference image - this removes
+# shrubs, stones and furniture that the network mistakes for a person again
+# and again. Without a usable reference every object counts.
+# Returns a hashref: ok, error, time, ms, snapshots, person/vehicle/animal
+# (confidence 0-100), hit (arrayref of wanted groups found), objects, w, h,
+# ref_age (seconds, -1 = no reference used), unchanged (objects ignored).
+sub local_detect {
+    my ($c, $cam) = @_;
+    my $g    = $c->{global};
+    my $n    = int($g->{local_snapshots} || 3); $n = 1 if $n < 1; $n = 5 if $n > 5;
+    my $thr  = int($g->{local_threshold} || 50); $thr = 20 if $thr < 20; $thr = 95 if $thr > 95;
+    my %want = map { ($_ => 1) } local_wanted($c);
+    my $dir  = local_dir();
+    my $keep = "$dir/$cam->{id}.jpg";
+    my $tmp  = "$keep.$$";
+    my $t0   = Time::HiRes::time();
+    my %res  = (ok => 0, error => '', time => int($t0), snapshots => 0, det_ms => 0, threshold => $thr,
+                person => 0, vehicle => 0, animal => 0, hit => [], objects => [], w => 0, h => 0,
+                ref_age => -1, unchanged => 0);
+    my $cmin = int($g->{local_change_min} || 25); $cmin = 5 if $cmin < 5; $cmin = 80 if $cmin > 80;
+    my ($ref, $ref_age) = $g->{local_change} ? local_ref_for($cam, $t0) : ();
+    my $best = -1;
+    for my $i (1 .. $n) {
+        my ($ok, $e) = local_snapshot($c, $cam, $tmp);
+        unless ($ok) { $res{error} = $e; last; }
+        # The detector reports from 30 % so that the web UI also shows near misses.
+        my ($r, $de) = local_run(60, '--threshold', '0.30', '--tiles', ($g->{local_tiles} ? 'auto' : 'off'), ($ref ? ('--ref', $ref) : ()), $tmp);
+        unless ($r) { $res{error} = $de; last; }
+        my $img = $r->{images}[0] || {};
+        unless ($img->{ok}) { $res{error} = 'Image: ' . ($img->{error} // 'unreadable'); last; }
+        $res{ok} = 1; $res{error} = ''; $res{snapshots} = $i; $res{det_ms} += $img->{ms} // 0;
+        my %s = (person => 0, vehicle => 0, animal => 0);
+        my $unchanged = 0;
+        for my $o (@{ $img->{objects} || [] }) {
+            my $pc = int(($o->{score} // 0) * 100 + 0.5);
+            if (defined $o->{change} && $o->{change} * 100 < $cmin) { $o->{static} = 1; $unchanged++; next; }
+            $s{ $o->{group} } = $pc if defined $s{ $o->{group} } && $pc > $s{ $o->{group} };
+        }
+        my $score = 0;
+        for my $k (keys %s) {
+            $res{$k} = $s{$k} if $s{$k} > $res{$k};
+            $score = $s{$k} if $want{$k} && $s{$k} > $score;
+        }
+        if ($score > $best) {
+            $best = $score;
+            rename($tmp, $keep);
+            @res{qw(objects w h)} = ($img->{objects} || [], $img->{w} // 0, $img->{h} // 0);
+            $res{unchanged} = $unchanged;
+            $res{ref_age}   = $img->{compared} ? $ref_age : -1;
+        }
+        $res{hit} = [grep { $want{$_} && $res{$_} >= $thr } map { $_->[0] } @LOCAL_OBJECTS];
+        last if @{ $res{hit} };
+        select(undef, undef, undef, 0.7) if $i < $n;
+    }
+    unlink $tmp;
+    $res{ms} = int((Time::HiRes::time() - $t0) * 1000);
+    return \%res;
+}
+
+sub local_state { return load_json($LOCAL_FILE, {}); }
+
+# Locked read-modify-write of local_state.json (alarm children and web UI).
+sub local_state_update {
+    my ($code) = @_;
+    open(my $lk, '>>', "$LOCAL_FILE.lock") or return;
+    flock($lk, LOCK_EX);
+    my $ls = load_json($LOCAL_FILE, {});
+    $ls->{cams} ||= {};
+    $code->($ls);
+    save_json_atomic($LOCAL_FILE, $ls);
+    flock($lk, LOCK_UN);
+    close $lk;
+    return 1;
+}
+
+# Stores one detection result of a camera; $source is 'alarm' or 'test'.
+sub local_store {
+    my ($cam, $r, $source, $trigger) = @_;
+    return local_state_update(sub {
+        my $e = $_[0]{cams}{ $cam->{id} } ||= {};
+        $e->{last}   = { %$r, source => $source, trigger => $trigger // 0 };
+        $e->{runs}   = ($e->{runs} // 0) + 1 if $source eq 'alarm';
+        $e->{hits}   = ($e->{hits} // 0) + 1 if $source eq 'alarm' && @{ $r->{hit} || [] };
+        $e->{errors} = ($e->{errors} // 0) + 1 if $source eq 'alarm' && !$r->{ok};
+    });
 }
 
 1;

@@ -35,6 +35,14 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
   **Licence plates:** a list of watched plates (`1AB2345 = tesla`) gives one Loxone input per car,
   `instar2lox.plate.tesla`, pulsed when the cloud recognises that plate (needs plate recognition in the
   INSTAR Cloud tariff). If the cloud ignores the plate filter, nothing is sent.
+- **Local AI (object detection on LoxBerry)** - optional, no cloud. After an MQTT alarm the plugin fetches up to
+  five still images from the camera and looks for persons, vehicles and animals with a bundled detector
+  (NanoDet-m on ncnn, static binary, no extra packages). Sends `instar2lox.<id>.local_person` (and/or
+  `.local_vehicle`, `.local_animal`) with the confidence in % only when an object is found - typically 1-5 s after
+  the alarm. Per camera on/off, minimum confidence, **Test now** with the analysed image and boxes in the web UI.
+  A **change check** against a reference image of the camera ignores things that are always there (a shrub or a
+  chair that the network takes for a person).
+  Less accurate than the INSTAR Cloud, weaker in infrared night images and for distant objects.
 - **Loxone** - generated Virtual UDP Input template. UDP is sent only on change; 0 always means OK.
 
 ## UDP commands (Virtual UDP Input, default port 7088)
@@ -45,6 +53,7 @@ LoxBerry plugin to monitor, manage and integrate INSTAR Full HD (1080p) IP camer
 | `instar2lox.<id>.outdated` | 1 = firmware outdated |
 | `instar2lox.<id>.alarm` | alarm pulse, value = trigger (1-4 zone, 5 PIR, 6 sound, 7-10 zone + PIR) |
 | `instar2lox.<id>.person` | pulse 1 = INSTAR Cloud detected a person (also `.vehicle`, `.animal` if enabled) |
+| `instar2lox.<id>.local_person` | pulse, value = confidence in % that LoxBerry found a person in the camera image (also `.local_vehicle`, `.local_animal` if enabled) |
 | `instar2lox.plate.<name>` | pulse 1 = INSTAR Cloud recognised a watched licence plate |
 | `instar2lox.offline_count` | number of offline cameras |
 | `instar2lox.outdated_count` | number of cameras with outdated firmware |
@@ -72,6 +81,30 @@ The cloud result arrives after upload and analysis (typically 20-60 s); use `.al
 immediate tablet pop-up and `.person` / `.plate.<name>` where a verified result matters.
 An area used only for licence plate recordings can be excluded from `.alarm` under
 Cameras -> Edit -> **Alarms to Loxone**.
+
+## Local AI (optional)
+
+1. Local AI tab: **Self-test** - shows that the detector runs on your LoxBerry and how long one analysis takes.
+2. Press **Test now** for a camera while somebody stands in its view; the analysed image is shown with a box
+   around everything the detector found.
+3. Enable local object detection, choose the objects and the cameras, save, then download the new VIU template.
+
+**Change check.** A small network sometimes sees a person in a shrub, a stone or a garden chair - always in the
+same place. Every few minutes (default 5) the plugin therefore takes a reference image of each selected camera
+while the camera has been quiet for 45 s, and an object counts only if at least 25 % of its box differs from that
+reference. Brightness and contrast are matched first, so daylight and exposure do not count as a change. The
+reference images are kept in memory (`/dev/shm/instar2lox`), not on the SD card; the newest one is used only if it
+is at least 20 s older than the analysed image, otherwise the one before it, so the person who triggered the alarm
+is never part of the reference. Without a usable reference every object counts. To try it: **Take reference
+images** with nobody in view, wait 20 s, walk in, **Test now**.
+
+The analysis is started by the camera's MQTT alarm (only for the alarm areas forwarded to Loxone), so the alarm
+listener must be enabled. The whole image is analysed first and then six overlapping tiles, which finds persons
+that are far away; switch "Detail" to the whole image only if your LoxBerry is too slow. Images are fetched from
+`/tmpfs/snap.jpg` with the camera login; the last analysed image per camera is kept in the plugin data folder only.
+
+Supported CPUs: ARMv7 and ARM64 (Raspberry Pi 2 / 3 / 4 / 5) and x86-64. The binaries in `bin/detect/` are built
+from `detector/detect.cpp` with `detector/build.sh`; see `THIRD_PARTY_NOTICES.md` for the bundled components.
 
 ## Watched plates from Loxone (HTTP API)
 
@@ -112,6 +145,7 @@ you click Install, and stays installed if the plugin is removed.
 - Config: `$LBPCONFIG/instar2lox/instar2lox.json` (mode 600, contains camera and INSTAR Cloud passwords)
 - State: `$LBPDATA/instar2lox/`
 - Logs: `$LBPLOG/instar2lox/` (worker, alarmd, cloudd, webui)
+- Local AI: detector `$LBPBIN/instar2lox/detect/`, last analysed images `$LBPDATA/instar2lox/local/`
 
 ## Notes
 
@@ -122,6 +156,13 @@ you click Install, and stays installed if the plugin is removed.
 
 ## Changelog
 
+- **1.1.1** - Local AI: change check against a reference image of the camera. Objects that are also in the
+  reference image (things that are always there and only look like a person) are ignored; the analysed image
+  shows them as "unchanged".
+- **1.1.0** - New tab "Local AI": object detection on LoxBerry itself, without any cloud. After an MQTT alarm the
+  plugin analyses still images of the camera with a bundled detector (NanoDet-m on ncnn, static binary for ARMv7,
+  ARM64 and x86-64) and sends `instar2lox.<id>.local_person` / `.local_vehicle` / `.local_animal` with the confidence
+  in % to Loxone. Per camera on/off, minimum confidence, self-test and "Test now" with the analysed image.
 - **1.0.4** - Watched licence plates can be set, removed and listed from Loxone through an HTTP API
   (`/plugins/instar2lox/api.cgi`, Miniserver virtual output, no LoxBerry login, access limited to the
   Miniserver by default). Input is normalised and validated, invalid requests are rejected and logged.
